@@ -5,6 +5,33 @@
   "subtitle": "Personal YouTube Music Player with 64-bit Studio DSP",
   "iconURL": "https://raw.githubusercontent.com/HangBaaaaae/klang-ios/main/icon.png",
   "website": "https://github.com/HangBaaaaae/klang-ios",
-  "apps": [],
+  "apps": [
+    {
+      "name": "Klang",
+      "bundleIdentifier": "dev.hangbaaaae.klang",
+      "developerName": "HangBaaaaae",
+      "subtitle": "64-bit Studio DSP YouTube Music Player",
+      "localizedDescription": "Klang for iPhone: 광고 없는 YouTube Music 재생, 순수 C99 64비트 10밴드 파라메트릭 EQ + 2.5ms Lookahead 리미터, 싱크 가사, 백그라운드/잠금화면/에어팟 컨트롤.",
+      "iconURL": "https://raw.githubusercontent.com/HangBaaaaae/klang-ios/main/icon.png",
+      "tintColor": "FF4D6D",
+      "version": "0.1.0",
+      "versionDate": "2026-12-07",
+      "date": "2026-12-07",
+      "downloadURL": "https://github.com/HangBaaaaae/klang-ios/releases/download/v0.1.0/Klang-iOS.ipa",
+      "size": 1423754,
+      "minOSVersion": "16.0",
+      "versions": [
+        {
+          "version": "0.1.0",
+          "date": "2026-12-07",
+          "localizedDescription": "Klang iOS v0.1.0 자동 빌드 (64-bit C99 Studio DSP + 싱크 가사 + 백그라운드 재생)",
+          "downloadURL": "https://github.com/HangBaaaaae/klang-ios/releases/download/v0.1.0/Klang-iOS.ipa",
+          "size": 1423754,
+          "minOSVersion": "16.0"
+        }
+      ],
+      "permissions": []
+    }
+  ],
   "news": []
 }
