@@ -1,0 +1,51 @@
+name: Klang
+options:
+  bundleIdPrefix: dev.hangbaaaae
+  deploymentTarget:
+    iOS: "16.0"
+  xcodeVersion: "16.0"
+  generateEmptyDirectories: false
+
+packages:
+  YouTubeKit:
+    url: https://github.com/alexeichhorn/YouTubeKit
+    from: "0.4.11"
+
+targets:
+  Klang:
+    type: application
+    platform: iOS
+    deploymentTarget: "16.0"
+    sources:
+      - path: Klang
+    dependencies:
+      - package: YouTubeKit
+    info:
+      path: Klang/Info.plist
+    settings:
+      base:
+        PRODUCT_NAME: Klang
+        PRODUCT_BUNDLE_IDENTIFIER: dev.hangbaaaae.klang
+        MARKETING_VERSION: "0.1.0"
+        CURRENT_PROJECT_VERSION: "1"
+        SWIFT_VERSION: "5.10"
+        SWIFT_OBJC_BRIDGING_HEADER: Klang/DSP/Klang-Bridging-Header.h
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+        ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME: AccentColor
+        TARGETED_DEVICE_FAMILY: "1"
+        SUPPORTS_MACCATALYST: NO
+        GENERATE_INFOPLIST_FILE: NO
+        CODE_SIGN_STYLE: Manual
+        CODE_SIGN_IDENTITY: ""
+        ENABLE_BITCODE: NO
+      configs:
+        Release:
+          GCC_OPTIMIZATION_LEVEL: "3"
+          SWIFT_OPTIMIZATION_LEVEL: "-O"
+schemes:
+  Klang:
+    build:
+      targets:
+        Klang: all
+    run:
+      config: Release

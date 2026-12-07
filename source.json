@@ -1,0 +1,10 @@
+{
+  "$schema": "https://json.schemastore.org/altstore-source.json",
+  "name": "Klang iOS",
+  "identifier": "dev.hangbaaaae.klang.source",
+  "subtitle": "Personal YouTube Music Player with 64-bit Studio DSP",
+  "iconURL": "https://raw.githubusercontent.com/HangBaaaaae/klang-ios/main/icon.png",
+  "website": "https://github.com/HangBaaaaae/klang-ios",
+  "apps": [],
+  "news": []
+}

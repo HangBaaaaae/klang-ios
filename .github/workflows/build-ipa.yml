@@ -1,0 +1,160 @@
+name: Build Klang iOS IPA
+
+on:
+  push:
+    branches: [main]
+    paths-ignore:
+      - "source.json"
+      - "README.md"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: build-ios-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-ipa:
+    name: Build Unsigned iOS IPA
+    runs-on: macos-latest
+    timeout-minutes: 30
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Show Xcode toolchain
+        run: |
+          xcodebuild -version
+          xcodebuild -showsdks | grep -i iphoneos
+
+      - name: Install XcodeGen
+        run: brew install xcodegen
+
+      - name: Generate Xcode project
+        run: xcodegen generate
+
+      - name: Resolve Swift packages
+        run: |
+          xcodebuild -resolvePackageDependencies \
+            -project Klang.xcodeproj \
+            -scheme Klang \
+            -derivedDataPath build
+
+      - name: Build unsigned Release app
+        run: |
+          set -o pipefail
+          xcodebuild \
+            -project Klang.xcodeproj \
+            -scheme Klang \
+            -configuration Release \
+            -destination 'generic/platform=iOS' \
+            -derivedDataPath build \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            AD_HOC_CODE_SIGNING_ALLOWED=NO \
+            build 2>&1 | tee build.log | tail -n 60 \
+            || { echo "::group::Compiler Errors"; grep -E "(error:|fatal error:)" build.log | head -n 80; echo "::endgroup::"; exit 1; }
+
+      - name: Package Klang-iOS.ipa
+        run: |
+          set -euo pipefail
+          rm -rf Payload Klang-iOS.ipa
+          mkdir -p Payload
+          cp -R build/Build/Products/Release-iphoneos/Klang.app Payload/
+          zip -qry Klang-iOS.ipa Payload
+          ls -lh Klang-iOS.ipa
+
+      - name: Upload IPA artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: Klang-iOS-IPA
+          path: Klang-iOS.ipa
+          retention-days: 30
+
+      - name: Publish GitHub Release & Update SideStore source.json
+        if: github.ref == 'refs/heads/main'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          VERSION=$(grep -E 'MARKETING_VERSION:' project.yml | head -n1 | sed -E 's/.*"([^"]+)".*/\1/')
+          TAG="v${VERSION}"
+          echo "Publishing release ${TAG}..."
+
+          if gh release view "${TAG}" >/dev/null 2>&1; then
+            gh release upload "${TAG}" Klang-iOS.ipa --clobber
+          else
+            gh release create "${TAG}" Klang-iOS.ipa \
+              --title "Klang iOS ${TAG}" \
+              --notes "Klang iOS native SwiftUI player with 64-bit C99 Studio DSP (10-Band Parametric EQ + 2.5ms Lookahead Limiter), Background Playback, Lock Screen / AirPods Controls, and Synced Lyrics."
+          fi
+
+          python3 - <<'PY'
+          import datetime, json, os
+
+          repo = os.environ["GITHUB_REPOSITORY"]
+          version = open("project.yml", encoding="utf-8").read()
+          import re
+          m = re.search(r'MARKETING_VERSION:\s*"([^"]+)"', version)
+          ver = m.group(1) if m else "0.1.0"
+          tag = f"v{ver}"
+          size = os.path.getsize("Klang-iOS.ipa")
+          today = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%d")
+          dl_url = f"https://github.com/{repo}/releases/download/{tag}/Klang-iOS.ipa"
+          icon_url = f"https://raw.githubusercontent.com/{repo}/main/icon.png"
+
+          source = {
+              "$schema": "https://json.schemastore.org/altstore-source.json",
+              "name": "Klang iOS",
+              "identifier": "dev.hangbaaaae.klang.source",
+              "subtitle": "Personal YouTube Music Player with 64-bit Studio DSP",
+              "iconURL": icon_url,
+              "website": f"https://github.com/{repo}",
+              "apps": [
+                  {
+                      "name": "Klang",
+                      "bundleIdentifier": "dev.hangbaaaae.klang",
+                      "developerName": "HangBaaaaae",
+                      "subtitle": "64-bit Studio DSP YouTube Music Player",
+                      "localizedDescription": "Klang for iPhone: 광고 없는 YouTube Music 재생, 순수 C99 64비트 10밴드 파라메트릭 EQ + 2.5ms Lookahead 리미터, 싱크 가사, 백그라운드/잠금화면/에어팟 컨트롤.",
+                      "iconURL": icon_url,
+                      "tintColor": "FF4D6D",
+                      "version": ver,
+                      "versionDate": today,
+                      "date": today,
+                      "downloadURL": dl_url,
+                      "size": size,
+                      "minOSVersion": "16.0",
+                      "versions": [
+                          {
+                              "version": ver,
+                              "date": today,
+                              "localizedDescription": f"Klang iOS {tag} 자동 빌드 (64-bit C99 Studio DSP + 싱크 가사 + 백그라운드 재생)",
+                              "downloadURL": dl_url,
+                              "size": size,
+                              "minOSVersion": "16.0",
+                          }
+                      ],
+                      "permissions": [],
+                  }
+              ],
+              "news": [],
+          }
+
+          with open("source.json", "w", encoding="utf-8") as f:
+              json.dump(source, f, ensure_ascii=False, indent=2)
+              f.write("\n")
+          print(f"Updated source.json: version={ver}, size={size}")
+          PY
+
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add source.json
+          if ! git diff --cached --quiet; then
+            git commit -m "chore: update SideStore source.json for ${TAG} [skip ci]"
+            git push
+          fi
