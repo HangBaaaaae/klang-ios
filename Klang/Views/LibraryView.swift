@@ -22,6 +22,8 @@ struct LibraryView: View {
                                 title: "좋아요한 곡",
                                 tracks: library.allLikedTracks,
                                 emptyMessage: "좋아요를 누른 곡이 여기에 모입니다.",
+                                heroIcon: "heart.fill",
+                                heroColors: [Color(red: 1.0, green: 0.36, blue: 0.48), Color(red: 0.90, green: 0.22, blue: 0.38)],
                                 player: player,
                                 library: library
                             )
@@ -91,7 +93,8 @@ struct LibraryView: View {
                                         SimpleTrackCollectionView(
                                             title: pl.name,
                                             tracks: pl.tracks,
-                                            emptyMessage: "이 플레이리스트에 아직 곡이 없습니다.",
+                                            emptyMessage: "곡 우측 ⋯ 메뉴에서 이 플레이리스트에 곡을 담아보세요.",
+                                            coverURL: pl.tracks.first?.highResArtworkURL,
                                             player: player,
                                             library: library
                                         )
@@ -235,37 +238,173 @@ private struct SimpleTrackCollectionView: View {
     let title: String
     let tracks: [Track]
     let emptyMessage: String
+    var coverURL: URL? = nil
+    var heroIcon: String? = nil
+    var heroColors: [Color] = [KlangTheme.accent, KlangTheme.accent.opacity(0.6)]
+    var showBatchDownload: Bool = true
     @ObservedObject var player: AudioPlayerManager
     @ObservedObject var library: LibraryStore
+    @ObservedObject private var offline = OfflineDownloadManager.shared
+
+    @State private var actionTrack: Track?
+
+    private var effectiveCoverURL: URL? {
+        coverURL ?? tracks.first?.highResArtworkURL
+    }
+
+    private var totalDurationText: String {
+        let totalSeconds = tracks.reduce(0) { $0 + max(0, $1.durationSeconds) }
+        guard totalSeconds > 0 else { return "" }
+        let hours = totalSeconds / 3600
+        let mins = (totalSeconds % 3600) / 60
+        if hours > 0 {
+            return "\(hours)시간 \(mins)분"
+        }
+        return "\(max(1, mins))분"
+    }
+
+    private var allDownloaded: Bool {
+        !tracks.isEmpty && tracks.allSatisfy { offline.isDownloaded($0.videoId) }
+    }
 
     var body: some View {
         ScrollView {
-            VStack(spacing: 8) {
+            VStack(spacing: 0) {
                 if tracks.isEmpty {
-                    Text(emptyMessage)
-                        .font(.system(size: 14))
-                        .foregroundStyle(KlangTheme.textSecondary)
-                        .padding(.top, 90)
-                } else {
-                    HStack {
-                        Button {
-                            player.play(track: tracks[0], inList: tracks)
-                        } label: {
-                            Label("모두 재생", systemImage: "play.fill")
-                                .font(.system(size: 13, weight: .bold))
-                                .foregroundStyle(.white)
-                                .padding(.horizontal, 18)
-                                .padding(.vertical, 9)
-                                .background(Capsule().fill(KlangTheme.accent))
+                    VStack(spacing: 14) {
+                        if let heroIcon {
+                            Image(systemName: heroIcon)
+                                .font(.system(size: 40, weight: .bold))
+                                .foregroundStyle(
+                                    LinearGradient(colors: heroColors, startPoint: .topLeading, endPoint: .bottomTrailing)
+                                )
                         }
-                        .buttonStyle(.plain)
-                        Spacer()
-                        Text("\(tracks.count)곡")
-                            .font(.system(size: 12, weight: .semibold))
+                        Text(emptyMessage)
+                            .font(.system(size: 14, weight: .medium))
                             .foregroundStyle(KlangTheme.textSecondary)
+                            .multilineTextAlignment(.center)
                     }
-                    .padding(.horizontal, 16)
-                    .padding(.vertical, 8)
+                    .padding(.horizontal, 32)
+                    .padding(.top, 100)
+                } else {
+                    // Rich Playlist Detail Hero Header (Blurred Backdrop + 176pt Cover + Play/Shuffle/Download)
+                    VStack(spacing: 14) {
+                        if let artURL = effectiveCoverURL, heroIcon == nil {
+                            ArtworkImage(url: artURL, size: 176, cornerRadius: 18)
+                                .shadow(color: .black.opacity(0.55), radius: 22, y: 10)
+                        } else if let heroIcon {
+                            ZStack {
+                                RoundedRectangle(cornerRadius: 22, style: .continuous)
+                                    .fill(
+                                        LinearGradient(colors: heroColors, startPoint: .topLeading, endPoint: .bottomTrailing)
+                                    )
+                                    .frame(width: 156, height: 156)
+                                    .shadow(color: heroColors[0].opacity(0.35), radius: 20, y: 10)
+                                Image(systemName: heroIcon)
+                                    .font(.system(size: 56, weight: .bold))
+                                    .foregroundStyle(.white)
+                            }
+                        } else {
+                            ArtworkImage(url: nil, size: 176, cornerRadius: 18)
+                        }
+
+                        VStack(spacing: 4) {
+                            Text(title)
+                                .font(.system(size: 22, weight: .heavy))
+                                .foregroundStyle(.white)
+                                .multilineTextAlignment(.center)
+                                .lineLimit(2)
+
+                            Text(totalDurationText.isEmpty ? "\(tracks.count)곡" : "\(tracks.count)곡 · 총 \(totalDurationText)")
+                                .font(.system(size: 13, weight: .semibold))
+                                .foregroundStyle(KlangTheme.textSecondary)
+                                .monospacedDigit()
+                        }
+                        .padding(.horizontal, 24)
+
+                        // Action Bar: Play All (Coral) + Shuffle (Glass) + Batch Offline Download
+                        HStack(spacing: 10) {
+                            Button {
+                                KlangHaptics.medium()
+                                player.isShuffled = false
+                                player.play(track: tracks[0], inList: tracks)
+                            } label: {
+                                Label("전체 재생", systemImage: "play.fill")
+                                    .font(.system(size: 14, weight: .bold))
+                                    .foregroundStyle(.white)
+                                    .frame(maxWidth: .infinity)
+                                    .frame(height: 46)
+                                    .background(Capsule().fill(KlangTheme.accent))
+                            }
+                            .buttonStyle(.plain)
+
+                            Button {
+                                KlangHaptics.light()
+                                player.playShuffled(tracks)
+                            } label: {
+                                Label("셔플", systemImage: "shuffle")
+                                    .font(.system(size: 14, weight: .bold))
+                                    .foregroundStyle(.white)
+                                    .frame(maxWidth: .infinity)
+                                    .frame(height: 46)
+                                    .background(
+                                        Capsule()
+                                            .fill(KlangTheme.surfaceLight)
+                                            .overlay(Capsule().stroke(KlangTheme.hairline, lineWidth: 0.8))
+                                    )
+                            }
+                            .buttonStyle(.plain)
+
+                            if showBatchDownload {
+                                Button {
+                                    KlangHaptics.light()
+                                    for t in tracks where !offline.isDownloaded(t.videoId) && !offline.isDownloading(t.videoId) {
+                                        offline.download(t)
+                                    }
+                                } label: {
+                                    Image(systemName: allDownloaded ? "checkmark.circle.fill" : "arrow.down.to.line")
+                                        .font(.system(size: 17, weight: .bold))
+                                        .foregroundStyle(allDownloaded ? Color(red: 0.36, green: 0.86, blue: 0.58) : .white)
+                                        .frame(width: 46, height: 46)
+                                        .background(
+                                            Circle()
+                                                .fill(KlangTheme.surfaceLight)
+                                                .overlay(Circle().stroke(KlangTheme.hairline, lineWidth: 0.8))
+                                        )
+                                }
+                                .buttonStyle(.plain)
+                            }
+                        }
+                        .padding(.horizontal, 20)
+                        .padding(.top, 4)
+                    }
+                    .padding(.top, 16)
+                    .padding(.bottom, 22)
+                    .frame(maxWidth: .infinity)
+                    .background {
+                        GeometryReader { geo in
+                            ZStack {
+                                if let artURL = effectiveCoverURL {
+                                    ArtworkImage(url: artURL, size: max(geo.size.width, geo.size.height), cornerRadius: 0)
+                                        .frame(width: geo.size.width, height: geo.size.height)
+                                        .blur(radius: 56)
+                                        .opacity(0.32)
+                                        .clipped()
+                                }
+                                LinearGradient(
+                                    colors: [
+                                        KlangTheme.canvas.opacity(0.15),
+                                        KlangTheme.canvas.opacity(0.85),
+                                        KlangTheme.canvas,
+                                    ],
+                                    startPoint: .top,
+                                    endPoint: .bottom
+                                )
+                            }
+                            .frame(width: geo.size.width, height: geo.size.height)
+                            .clipped()
+                        }
+                    }
 
                     LazyVStack(spacing: 0) {
                         ForEach(Array(tracks.enumerated()), id: \.element.videoId) { idx, track in
@@ -280,7 +419,8 @@ private struct SimpleTrackCollectionView: View {
                                 onPlayNext: { player.playNext(track) },
                                 onAddToQueue: { player.appendToQueue(track) },
                                 onToggleLike: { library.toggleLike(track) },
-                                onAddToPlaylist: { pid in library.addTrack(track, toPlaylist: pid) }
+                                onAddToPlaylist: { pid in library.addTrack(track, toPlaylist: pid) },
+                                onMore: { actionTrack = track }
                             )
                         }
                     }
@@ -291,6 +431,11 @@ private struct SimpleTrackCollectionView: View {
         .background(KlangTheme.canvas.ignoresSafeArea())
         .navigationTitle(title)
         .navigationBarTitleDisplayMode(.inline)
+        .sheet(item: $actionTrack) { track in
+            TrackActionSheet(track: track, player: player, library: library)
+                .presentationDetents([.fraction(0.56), .medium])
+                .presentationDragIndicator(.visible)
+        }
     }
 }
 
@@ -305,7 +450,10 @@ private struct OfflineCollectionView: View {
         SimpleTrackCollectionView(
             title: "오프라인 저장",
             tracks: offline.downloadedTracks,
-            emptyMessage: "곡을 길게 눌러 오프라인으로 저장하면 데이터 없이 재생됩니다.",
+            emptyMessage: "곡 우측 ⋯ 메뉴에서 오프라인으로 저장하면 데이터 없이 재생됩니다.",
+            heroIcon: "arrow.down.to.line.compact",
+            heroColors: [Color(red: 0.30, green: 0.86, blue: 0.62), Color(red: 0.18, green: 0.72, blue: 0.50)],
+            showBatchDownload: false,
             player: player,
             library: library
         )
@@ -347,6 +495,7 @@ private struct RemotePlaylistDetailView: View {
                     title: playlist.title,
                     tracks: tracks,
                     emptyMessage: "트랙을 불러오지 못했습니다.",
+                    coverURL: playlist.artworkURL,
                     player: player,
                     library: library
                 )

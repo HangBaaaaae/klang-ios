@@ -6,10 +6,12 @@ struct HomeView: View {
     let onOpenEQ: () -> Void
 
     @ObservedObject private var auth = KeychainAuthStore.shared
+    @State private var selectedMood: HomeMood = .top100
     @State private var chartTracks: [Track] = []
     @State private var isLoading: Bool = false
     @State private var loadError: String?
     @State private var showLoginSheet: Bool = false
+    @State private var actionTrack: Track?
 
     private var quickResumeTracks: [Track] {
         if !library.recentTracks.isEmpty {
@@ -18,10 +20,17 @@ struct HomeView: View {
         return Array(chartTracks.prefix(4))
     }
 
+    private var sectionTitle: String {
+        switch selectedMood {
+        case .top100: return "한국 인기 TOP 100"
+        default: return "\(selectedMood.rawValue) 추천"
+        }
+    }
+
     var body: some View {
         NavigationStack {
             ScrollView {
-                VStack(alignment: .leading, spacing: 22) {
+                VStack(alignment: .leading, spacing: 20) {
                     Text(KlangTheme.timeGreeting)
                         .font(.system(size: 26, weight: .heavy))
                         .foregroundStyle(.white)
@@ -67,10 +76,41 @@ struct HomeView: View {
                         .padding(.horizontal, 20)
                     }
 
-                    // Popular Charts / Personalized Picks
+                    // FLO-Inspired Situation & Mood Filter Strip
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        HStack(spacing: 8) {
+                            ForEach(HomeMood.allCases) { mood in
+                                let active = selectedMood == mood
+                                Button {
+                                    guard selectedMood != mood else { return }
+                                    KlangHaptics.selection()
+                                    selectedMood = mood
+                                    Task { await loadFeed(mood: mood, force: false) }
+                                } label: {
+                                    Text(mood.rawValue)
+                                        .font(.system(size: 13, weight: .bold))
+                                        .foregroundStyle(active ? KlangTheme.canvas : KlangTheme.textPrimary)
+                                        .padding(.horizontal, 15)
+                                        .padding(.vertical, 8)
+                                        .background(
+                                            Capsule()
+                                                .fill(active ? Color.white : KlangTheme.surface)
+                                                .overlay(
+                                                    Capsule()
+                                                        .stroke(active ? Color.clear : KlangTheme.hairline, lineWidth: 0.8)
+                                                )
+                                        )
+                                }
+                                .buttonStyle(.plain)
+                            }
+                        }
+                        .padding(.horizontal, 20)
+                    }
+
+                    // TOP 100 Chart / Mood Recommendation List
                     VStack(alignment: .leading, spacing: 6) {
                         HStack {
-                            Text(auth.isSignedIn ? "맞춤 추천" : "인기 차트")
+                            Text(sectionTitle)
                                 .font(.system(size: 19, weight: .bold))
                                 .foregroundStyle(.white)
                             Spacer()
@@ -110,7 +150,7 @@ struct HomeView: View {
                                     .font(.system(size: 13))
                                     .foregroundStyle(KlangTheme.textSecondary)
                                 Button("다시 시도") {
-                                    Task { await loadFeed(force: true) }
+                                    Task { await loadFeed(mood: selectedMood, force: true) }
                                 }
                                 .buttonStyle(.bordered)
                                 .tint(KlangTheme.accent)
@@ -125,13 +165,15 @@ struct HomeView: View {
                                         isCurrent: player.currentTrack?.videoId == track.videoId,
                                         isPlaying: player.isPlaying,
                                         isLiked: library.isLiked(track),
+                                        rank: selectedMood == .top100 ? (idx + 1) : nil,
                                         playlists: library.playlists,
                                         showDivider: idx < chartTracks.count - 1,
                                         onTap: { player.play(track: track, inList: chartTracks) },
                                         onPlayNext: { player.playNext(track) },
                                         onAddToQueue: { player.appendToQueue(track) },
                                         onToggleLike: { library.toggleLike(track) },
-                                        onAddToPlaylist: { pid in library.addTrack(track, toPlaylist: pid) }
+                                        onAddToPlaylist: { pid in library.addTrack(track, toPlaylist: pid) },
+                                        onMore: { actionTrack = track }
                                     )
                                 }
                             }
@@ -143,13 +185,13 @@ struct HomeView: View {
             }
             .background(KlangTheme.canvas.ignoresSafeArea())
             .refreshable {
-                await loadFeed(force: true)
+                await loadFeed(mood: selectedMood, force: true)
                 if auth.isSignedIn {
                     await library.syncAccountLibrary()
                 }
             }
             .task {
-                await loadFeed(force: false)
+                await loadFeed(mood: selectedMood, force: false)
                 if auth.isSignedIn && library.accountLikedTracks.isEmpty {
                     await library.syncAccountLibrary()
                 }
@@ -187,13 +229,13 @@ struct HomeView: View {
                             onSync: {
                                 Task {
                                     await library.syncAccountLibrary()
-                                    await loadFeed(force: true)
+                                    await loadFeed(mood: selectedMood, force: true)
                                 }
                             },
                             onSignOut: {
                                 auth.signOut()
                                 library.clearAccountCache()
-                                Task { await loadFeed(force: true) }
+                                Task { await loadFeed(mood: selectedMood, force: true) }
                             }
                         )
                     }
@@ -202,29 +244,38 @@ struct HomeView: View {
             .sheet(isPresented: $showLoginSheet) {
                 GoogleSignInSheet {
                     Task {
-                        await loadFeed(force: true)
+                        await loadFeed(mood: selectedMood, force: true)
                         await library.syncAccountLibrary()
                     }
                 }
             }
+            .sheet(item: $actionTrack) { track in
+                TrackActionSheet(track: track, player: player, library: library)
+                    .presentationDetents([.fraction(0.56), .medium])
+                    .presentationDragIndicator(.visible)
+            }
         }
     }
 
-    private func loadFeed(force: Bool) async {
-        if !force && !chartTracks.isEmpty { return }
+    private func loadFeed(mood: HomeMood, force: Bool) async {
         isLoading = true
         loadError = nil
+        if mood != selectedMood { return }
         do {
-            let tracks = try await InnertubeService.shared.fetchHomePicks()
+            let tracks = try await InnertubeService.shared.fetchMoodFeed(mood, force: force)
+            guard mood == selectedMood else { return }
             chartTracks = tracks
-            // Pre-resolve top 2 tracks in background so tapping starts playback near-instantly!
             let topIds = tracks.prefix(2).map(\.videoId)
             Task.detached(priority: .utility) {
                 await StreamResolver.shared.prefetch(videoIds: Array(topIds))
             }
         } catch {
-            loadError = "차트를 불러오지 못했습니다. 아래로 당겨 새로고침해 주세요."
+            if mood == selectedMood && chartTracks.isEmpty {
+                loadError = "차트를 불러오지 못했습니다. 아래로 당겨 새로고침해 주세요."
+            }
         }
-        isLoading = false
+        if mood == selectedMood {
+            isLoading = false
+        }
     }
 }

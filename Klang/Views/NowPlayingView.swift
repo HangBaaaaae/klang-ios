@@ -1,8 +1,10 @@
 import SwiftUI
 
 /// Immersive full-screen Now Playing & Synced Lyrics view calibrated for iPhone 17 Pro (402×874 pt).
-/// Supports swipe-down to dismiss, horizontal cover swipe for next/prev, Apple Music slim scrubber,
-/// native AirPlay/AirPods route picker, and full-screen synced Korean-translated lyrics.
+/// Features:
+/// - Cover Mode: Swipe-down dismiss, horizontal artwork swipe, 2-line FLO-style live synced lyric preview
+/// - Lyrics Mode: Fullscreen synced lyrics + Korean translation + collapsible Inline Sync Adjuster + Multi-Source Lyrics Picker
+/// - Queue Mode: Reorder-ready Up Next list with TrackActionSheet
 struct NowPlayingView: View {
     @ObservedObject var player: AudioPlayerManager
     @ObservedObject var library: LibraryStore
@@ -11,6 +13,9 @@ struct NowPlayingView: View {
 
     @State private var mode: Int = 0 // 0: 커버, 1: 가사, 2: 재생 목록
     @State private var showEQ: Bool = false
+    @State private var showSyncAdjuster: Bool = false
+    @State private var showLyricsPicker: Bool = false
+    @State private var actionTrack: Track?
     @State private var isScrubbing: Bool = false
     @State private var scrubTime: Double = 0
     @State private var artworkDragOffset: CGFloat = 0
@@ -91,6 +96,16 @@ struct NowPlayingView: View {
                 .presentationDetents([.fraction(0.72), .large])
                 .presentationDragIndicator(.visible)
         }
+        .sheet(isPresented: $showLyricsPicker) {
+            LyricsPickerSheet(player: player)
+                .presentationDetents([.fraction(0.76), .large])
+                .presentationDragIndicator(.visible)
+        }
+        .sheet(item: $actionTrack) { track in
+            TrackActionSheet(track: track, player: player, library: library)
+                .presentationDetents([.fraction(0.56), .medium])
+                .presentationDragIndicator(.visible)
+        }
     }
 
     private var ambientBackdrop: some View {
@@ -120,11 +135,11 @@ struct NowPlayingView: View {
         .ignoresSafeArea()
     }
 
-    // MARK: - Mode 0: Cover Mode (Exact 402×874 iPhone 17 Pro Proportions + Swipe Down Dismiss)
+    // MARK: - Mode 0: Cover Mode (Exact 402×874 iPhone 17 Pro Proportions + 2-Line Live Lyric Preview)
 
     private var coverModeLayout: some View {
         GeometryReader { geo in
-            let artSize = min(geo.size.width - 52, geo.size.height * 0.48, 350)
+            let artSize = min(geo.size.width - 68, geo.size.height * 0.42, 316)
 
             VStack(spacing: 0) {
                 Capsule()
@@ -163,11 +178,11 @@ struct NowPlayingView: View {
                 .padding(.horizontal, 20)
                 .padding(.top, 4)
 
-                Spacer(minLength: 10)
+                Spacer(minLength: 8)
 
                 // Large Album Artwork (Swipe Left/Right = Next/Prev, Swipe Down = Dismiss)
                 if let track = player.currentTrack {
-                    ArtworkImage(url: track.highResArtworkURL, size: max(220, artSize), cornerRadius: 20)
+                    ArtworkImage(url: track.highResArtworkURL, size: max(200, artSize), cornerRadius: 20)
                         .shadow(color: .black.opacity(0.55), radius: 28, y: 12)
                         .scaleEffect(player.isPlaying ? 1.0 : 0.94)
                         .offset(x: artworkDragOffset)
@@ -203,7 +218,54 @@ struct NowPlayingView: View {
                         )
                 }
 
-                Spacer(minLength: 14)
+                // FLO-Style 2-Line Live Synced Lyric Preview (Tap to Expand Fullscreen Lyrics)
+                Button {
+                    KlangHaptics.selection()
+                    withAnimation(.easeInOut(duration: 0.2)) {
+                        mode = 1
+                    }
+                } label: {
+                    VStack(spacing: 4) {
+                        if let pair = player.liveLyricPreviewPair {
+                            if !pair.current.isEmpty {
+                                Text(pair.current)
+                                    .font(.system(size: 14, weight: .bold))
+                                    .foregroundStyle(.white)
+                                    .lineLimit(1)
+                            }
+                            if !pair.next.isEmpty {
+                                Text(pair.next)
+                                    .font(.system(size: 12.5, weight: .medium))
+                                    .foregroundStyle(Color.white.opacity(0.46))
+                                    .lineLimit(1)
+                            }
+                        } else if player.isLoadingLyrics {
+                            Text("가사 불러오는 중...")
+                                .font(.system(size: 12.5, weight: .medium))
+                                .foregroundStyle(Color.white.opacity(0.32))
+                        } else if let plainPreview = player.selectedLyrics?.previewText, !plainPreview.isEmpty {
+                            Text(plainPreview)
+                                .font(.system(size: 13.5, weight: .semibold))
+                                .foregroundStyle(Color.white.opacity(0.70))
+                                .lineLimit(1)
+                            Text("탭하여 전체 가사 보기")
+                                .font(.system(size: 11.5, weight: .medium))
+                                .foregroundStyle(Color.white.opacity(0.36))
+                        } else {
+                            Text("가사 보기 · 직접 선택")
+                                .font(.system(size: 12.5, weight: .medium))
+                                .foregroundStyle(Color.white.opacity(0.30))
+                        }
+                    }
+                    .frame(maxWidth: .infinity)
+                    .frame(height: 44)
+                    .padding(.horizontal, 28)
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .padding(.top, 14)
+
+                Spacer(minLength: 8)
 
                 if let err = player.errorMessage {
                     Text(err)
@@ -353,14 +415,14 @@ struct NowPlayingView: View {
                     .buttonStyle(.plain)
                 }
                 .padding(.horizontal, 26)
-                .padding(.top, 14)
-                .padding(.bottom, 10)
+                .padding(.top, 12)
+                .padding(.bottom, 8)
             }
             .frame(width: geo.size.width, height: geo.size.height)
         }
     }
 
-    // MARK: - Mode 1: Fullscreen Synced Lyrics
+    // MARK: - Mode 1: Fullscreen Synced Lyrics + Inline Sync Adjuster + Candidate Picker
 
     private var lyricsModeLayout: some View {
         VStack(spacing: 0) {
@@ -390,7 +452,7 @@ struct NowPlayingView: View {
                     Spacer()
                     ProgressView().tint(.white)
                     Spacer()
-                } else if let lyr = player.lyrics, lyr.isSynced {
+                } else if let lyr = player.selectedLyrics, lyr.isSynced {
                     let effectiveTime = player.currentTime + player.lyricsOffsetSeconds
                     let activeIdx = activeLyricIndex(lines: lyr.syncedLines, time: effectiveTime)
                     ScrollViewReader { proxy in
@@ -434,7 +496,7 @@ struct NowPlayingView: View {
                             }
                         }
                     }
-                } else if let plain = player.lyrics?.plainText, !plain.isEmpty {
+                } else if let plain = player.selectedLyrics?.plainText, !plain.isEmpty {
                     ScrollView {
                         Text(plain)
                             .font(.system(size: 18, weight: .semibold))
@@ -445,39 +507,133 @@ struct NowPlayingView: View {
                     }
                 } else {
                     Spacer()
-                    Text("싱크 가사가 없습니다.")
-                        .font(.system(size: 15, weight: .medium))
-                        .foregroundStyle(KlangTheme.textSecondary)
+                    VStack(spacing: 14) {
+                        Text("자동 매칭된 싱크 가사가 없습니다.")
+                            .font(.system(size: 15, weight: .semibold))
+                            .foregroundStyle(KlangTheme.textSecondary)
+                        Button {
+                            KlangHaptics.light()
+                            showLyricsPicker = true
+                        } label: {
+                            Label("가사 직접 검색 · 선택", systemImage: "text.magnifyingglass")
+                                .font(.system(size: 13, weight: .bold))
+                                .foregroundStyle(.white)
+                                .padding(.horizontal, 18)
+                                .padding(.vertical, 10)
+                                .background(Capsule().fill(KlangTheme.accent))
+                        }
+                        .buttonStyle(.plain)
+                    }
                     Spacer()
                 }
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
 
-            HStack {
-                if let lyr = player.lyrics, lyr.needsKoreanTranslation {
+            // Collapsible Inline Real-Time Sync Offset Adjuster Bar
+            if showSyncAdjuster {
+                HStack(spacing: 6) {
+                    syncButton("-0.5s") { player.adjustLyricsOffset(by: -0.5) }
+                    syncButton("-0.1s") { player.adjustLyricsOffset(by: -0.1) }
+
+                    Button {
+                        KlangHaptics.medium()
+                        player.resetLyricsOffset()
+                    } label: {
+                        Text(abs(player.lyricsOffsetSeconds) < 0.01 ? "0.0s" : String(format: "%+.1fs", player.lyricsOffsetSeconds))
+                            .font(.system(size: 12, weight: .heavy))
+                            .foregroundStyle(abs(player.lyricsOffsetSeconds) < 0.01 ? .white : KlangTheme.accent)
+                            .monospacedDigit()
+                            .frame(maxWidth: .infinity)
+                            .frame(height: 34)
+                            .background(Capsule().fill(Color.white.opacity(0.10)))
+                    }
+                    .buttonStyle(.plain)
+
+                    syncButton("+0.1s") { player.adjustLyricsOffset(by: 0.1) }
+                    syncButton("+0.5s") { player.adjustLyricsOffset(by: 0.5) }
+                }
+                .padding(6)
+                .background(
+                    Capsule()
+                        .fill(KlangTheme.surface.opacity(0.92))
+                        .overlay(Capsule().stroke(Color.white.opacity(0.14), lineWidth: 0.8))
+                )
+                .padding(.horizontal, 20)
+                .padding(.bottom, 8)
+                .transition(.move(edge: .bottom).combined(with: .opacity))
+            }
+
+            // Clean 1-Row Lyrics Utility Bar: [한글 번역] · [싱크] · [가사 선택] + Play/Pause
+            HStack(spacing: 7) {
+                if let lyr = player.selectedLyrics, lyr.needsKoreanTranslation {
                     Button {
                         KlangHaptics.light()
                         player.toggleLyricsTranslation()
                     } label: {
-                        HStack(spacing: 5) {
+                        HStack(spacing: 4) {
                             if player.isTranslatingLyrics {
-                                ProgressView().scaleEffect(0.65).tint(.white)
+                                ProgressView().scaleEffect(0.6).tint(.white)
                             }
-                            Text("한글 번역")
+                            Text("번역")
                                 .font(.system(size: 12, weight: .bold))
                         }
                         .foregroundStyle(player.showLyricsTranslation ? .white : KlangTheme.textSecondary)
-                        .padding(.horizontal, 14)
+                        .padding(.horizontal, 11)
                         .padding(.vertical, 8)
                         .background(
                             Capsule()
-                                .fill(player.showLyricsTranslation ? Color.white.opacity(0.22) : Color.white.opacity(0.10))
+                                .fill(player.showLyricsTranslation ? KlangTheme.accent.opacity(0.85) : Color.white.opacity(0.12))
                         )
                     }
                     .buttonStyle(.plain)
                 }
 
-                Spacer()
+                if player.selectedLyrics?.isSynced == true {
+                    let hasOffset = abs(player.lyricsOffsetSeconds) >= 0.05
+                    Button {
+                        KlangHaptics.selection()
+                        withAnimation(.spring(response: 0.25, dampingFraction: 0.85)) {
+                            showSyncAdjuster.toggle()
+                        }
+                    } label: {
+                        Text(hasOffset ? String(format: "싱크 %+.1fs", player.lyricsOffsetSeconds) : "싱크")
+                            .font(.system(size: 12, weight: .bold))
+                            .monospacedDigit()
+                            .foregroundStyle((showSyncAdjuster || hasOffset) ? .white : KlangTheme.textSecondary)
+                            .padding(.horizontal, 11)
+                            .padding(.vertical, 8)
+                            .background(
+                                Capsule()
+                                    .fill((showSyncAdjuster || hasOffset) ? KlangTheme.accent.opacity(0.85) : Color.white.opacity(0.12))
+                            )
+                    }
+                    .buttonStyle(.plain)
+                }
+
+                Button {
+                    KlangHaptics.light()
+                    showLyricsPicker = true
+                } label: {
+                    HStack(spacing: 4) {
+                        Text("가사 선택")
+                            .font(.system(size: 12, weight: .bold))
+                        if player.lyricCandidates.count > 1 {
+                            Text("\(player.lyricCandidates.count)")
+                                .font(.system(size: 10, weight: .heavy))
+                                .foregroundStyle(.white.opacity(0.85))
+                                .padding(.horizontal, 5)
+                                .padding(.vertical, 1)
+                                .background(Capsule().fill(Color.white.opacity(0.18)))
+                        }
+                    }
+                    .foregroundStyle(.white)
+                    .padding(.horizontal, 11)
+                    .padding(.vertical, 8)
+                    .background(Capsule().fill(Color.white.opacity(0.12)))
+                }
+                .buttonStyle(.plain)
+
+                Spacer(minLength: 6)
 
                 Button {
                     KlangHaptics.medium()
@@ -495,9 +651,25 @@ struct NowPlayingView: View {
                 }
                 .buttonStyle(.plain)
             }
-            .padding(.horizontal, 24)
+            .padding(.horizontal, 20)
             .padding(.vertical, 8)
         }
+    }
+
+    private func syncButton(_ label: String, action: @escaping () -> Void) -> some View {
+        Button {
+            KlangHaptics.selection()
+            action()
+        } label: {
+            Text(label)
+                .font(.system(size: 12, weight: .bold))
+                .foregroundStyle(.white.opacity(0.92))
+                .monospacedDigit()
+                .frame(maxWidth: .infinity)
+                .frame(height: 34)
+                .background(Capsule().fill(Color.white.opacity(0.08)))
+        }
+        .buttonStyle(.plain)
     }
 
     // MARK: - Mode 2: Up Next Queue
@@ -537,7 +709,8 @@ struct NowPlayingView: View {
                             onPlayNext: { player.playNext(track) },
                             onAddToQueue: { player.appendToQueue(track) },
                             onToggleLike: { library.toggleLike(track) },
-                            onAddToPlaylist: { pid in library.addTrack(track, toPlaylist: pid) }
+                            onAddToPlaylist: { pid in library.addTrack(track, toPlaylist: pid) },
+                            onMore: { actionTrack = track }
                         )
                     }
                 }
@@ -565,6 +738,12 @@ struct NowPlayingView: View {
                         Label("플레이리스트에 담기", systemImage: "plus.rectangle.on.folder")
                     }
                 }
+            }
+
+            Button {
+                showLyricsPicker = true
+            } label: {
+                Label("가사 선택 · 검색", systemImage: "quote.bubble")
             }
 
             Menu {
@@ -595,16 +774,6 @@ struct NowPlayingView: View {
                 }
             } label: {
                 Label("수면 타이머", systemImage: "moon.zzz")
-            }
-
-            if mode == 1 {
-                Menu {
-                    Button("가사 0.2초 빠르게 (-0.2s)") { player.adjustLyricsOffset(by: -0.2) }
-                    Button("가사 0.2초 느리게 (+0.2s)") { player.adjustLyricsOffset(by: 0.2) }
-                    Button("싱크 초기화 (0.0s)") { player.resetLyricsOffset() }
-                } label: {
-                    Label("가사 싱크 조절 (\(String(format: "%+.1fs", player.lyricsOffsetSeconds)))", systemImage: "clock.arrow.2.circlepath")
-                }
             }
         } label: {
             Image(systemName: "ellipsis")

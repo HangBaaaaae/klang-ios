@@ -1,14 +1,33 @@
 import Foundation
 
-struct LyricsResult {
+struct LyricCandidate: Identifiable, Hashable {
+    let id: String
+    let title: String
+    let artist: String
+    let source: String       // "LRCLIB" or "Netease"
+    let durationSeconds: Int
     let syncedLines: [LyricLine]
     let plainText: String?
-    let source: String
 
     var isSynced: Bool { !syncedLines.isEmpty }
     var isEmpty: Bool { syncedLines.isEmpty && (plainText?.isEmpty ?? true) }
 
-    /// True if lyrics contain mostly non-Korean text (e.g., English/Japanese) worth translating.
+    var durationText: String {
+        guard durationSeconds > 0 else { return "" }
+        return String(format: "%d:%02d", durationSeconds / 60, durationSeconds % 60)
+    }
+
+    var previewText: String {
+        if let first = syncedLines.first(where: { $0.text.count > 2 }) {
+            return first.text
+        }
+        if let plain = plainText {
+            let line = plain.components(separatedBy: .newlines).first(where: { !$0.trimmingCharacters(in: .whitespaces).isEmpty }) ?? ""
+            return line
+        }
+        return ""
+    }
+
     var needsKoreanTranslation: Bool {
         let sample: String
         if !syncedLines.isEmpty {
@@ -33,50 +52,54 @@ struct LyricsResult {
     }
 }
 
-private struct LRCLibResponse: Decodable {
+private struct LRCLibRecord: Decodable {
+    let id: Int?
+    let trackName: String?
+    let artistName: String?
+    let duration: Double?
     let syncedLyrics: String?
     let plainLyrics: String?
 }
 
-/// Fetches time-synced LRC lyrics from LRCLIB and provides on-demand Korean line translations.
+/// Multi-source synced lyrics engine (LRCLIB + Netease Cloud Music) with candidate selection
+/// and on-demand Korean line translation.
 actor LyricsService {
     static let shared = LyricsService()
 
-    private var cache: [String: LyricsResult] = [:]
+    private var candidateCache: [String: [LyricCandidate]] = [:]
     private var translationCache: [String: [String]] = [:]
 
-    func fetchLyrics(for track: Track) async -> LyricsResult {
-        if let cached = cache[track.videoId] {
+    func fetchCandidates(for track: Track, customQuery: String? = nil) async -> [LyricCandidate] {
+        let cacheKey = customQuery.map { "q:\($0.lowercased())" } ?? "v:\(track.videoId)"
+        if let cached = candidateCache[cacheKey], !cached.isEmpty {
             return cached
         }
 
         let cleanTitle = normalizeTitle(track.title)
         let cleanArtist = track.artist.trimmingCharacters(in: .whitespacesAndNewlines)
+        let searchQuery = (customQuery?.trimmingCharacters(in: .whitespacesAndNewlines)).flatMap { $0.isEmpty ? nil : $0 }
+            ?? "\(cleanArtist) \(cleanTitle)"
 
-        if let result = await queryExact(title: cleanTitle, artist: cleanArtist, duration: track.durationSeconds),
-           !result.isEmpty {
-            cache[track.videoId] = result
-            return result
+        // Fetch LRCLIB exact + LRCLIB search + Netease in parallel!
+        async let lrcExactTask: [LyricCandidate] = customQuery == nil
+            ? fetchLRCLibExact(title: cleanTitle, artist: cleanArtist, duration: track.durationSeconds)
+            : []
+        async let lrcSearchTask = fetchLRCLibSearch(query: searchQuery)
+        async let lrcTitleOnlyTask: [LyricCandidate] = customQuery == nil
+            ? fetchLRCLibSearch(query: cleanTitle)
+            : []
+        async let neteaseTask = fetchNeteaseCandidates(query: searchQuery)
+
+        let combined = await (lrcExactTask + lrcSearchTask + neteaseTask + lrcTitleOnlyTask)
+        let ranked = rankAndDeduplicate(combined, targetDuration: track.durationSeconds)
+        if !ranked.isEmpty {
+            candidateCache[cacheKey] = ranked
         }
-
-        if let result = await querySearch(query: "\(cleanArtist) \(cleanTitle)"),
-           !result.isEmpty {
-            cache[track.videoId] = result
-            return result
-        }
-
-        if let result = await querySearch(query: cleanTitle), !result.isEmpty {
-            cache[track.videoId] = result
-            return result
-        }
-
-        let empty = LyricsResult(syncedLines: [], plainText: nil, source: "")
-        cache[track.videoId] = empty
-        return empty
+        return ranked
     }
 
-    func translateLinesToKorean(videoId: String, lines: [String]) async -> [String] {
-        if let cached = translationCache[videoId], cached.count == lines.count {
+    func translateLinesToKorean(candidateId: String, lines: [String]) async -> [String] {
+        if let cached = translationCache[candidateId], cached.count == lines.count {
             return cached
         }
         guard !lines.isEmpty else { return [] }
@@ -92,7 +115,6 @@ actor LyricsService {
                 let split = result.components(separatedBy: "\n")
                 for i in 0..<batch.count {
                     let tr = i < split.count ? split[i].trimmingCharacters(in: .whitespaces) : ""
-                    // Omit redundant translation when identical to original
                     translated.append(tr.caseInsensitiveCompare(batch[i]) == .orderedSame ? "" : tr)
                 }
             } else {
@@ -100,8 +122,153 @@ actor LyricsService {
             }
             idx = end
         }
-        translationCache[videoId] = translated
+        translationCache[candidateId] = translated
         return translated
+    }
+
+    // MARK: - LRCLIB
+
+    private func fetchLRCLibExact(title: String, artist: String, duration: Int) async -> [LyricCandidate] {
+        var comps = URLComponents(string: "https://lrclib.net/api/get")!
+        var items = [
+            URLQueryItem(name: "track_name", value: title),
+            URLQueryItem(name: "artist_name", value: artist),
+        ]
+        if duration > 0 {
+            items.append(URLQueryItem(name: "duration", value: String(duration)))
+        }
+        comps.queryItems = items
+        guard let url = comps.url else { return [] }
+        var req = URLRequest(url: url)
+        req.timeoutInterval = 8
+        req.setValue("Klang-iOS/2.0 (https://github.com/HangBaaaaae/klang-ios)", forHTTPHeaderField: "User-Agent")
+
+        guard let (data, resp) = try? await URLSession.shared.data(for: req),
+              let http = resp as? HTTPURLResponse, http.statusCode == 200,
+              let rec = try? JSONDecoder().decode(LRCLibRecord.self, from: data),
+              let cand = makeLRCLibCandidate(rec) else {
+            return []
+        }
+        return [cand]
+    }
+
+    private func fetchLRCLibSearch(query: String) async -> [LyricCandidate] {
+        var comps = URLComponents(string: "https://lrclib.net/api/search")!
+        comps.queryItems = [URLQueryItem(name: "q", value: query)]
+        guard let url = comps.url else { return [] }
+        var req = URLRequest(url: url)
+        req.timeoutInterval = 8
+        req.setValue("Klang-iOS/2.0 (https://github.com/HangBaaaaae/klang-ios)", forHTTPHeaderField: "User-Agent")
+
+        guard let (data, resp) = try? await URLSession.shared.data(for: req),
+              let http = resp as? HTTPURLResponse, http.statusCode == 200,
+              let list = try? JSONDecoder().decode([LRCLibRecord].self, from: data) else {
+            return []
+        }
+        return list.prefix(10).compactMap(makeLRCLibCandidate)
+    }
+
+    private func makeLRCLibCandidate(_ rec: LRCLibRecord) -> LyricCandidate? {
+        let synced = (rec.syncedLyrics ?? "").isEmpty ? [] : parseLRC(rec.syncedLyrics ?? "")
+        let plain = rec.plainLyrics
+        if synced.isEmpty && (plain?.isEmpty ?? true) { return nil }
+        let title = rec.trackName ?? "가사"
+        let artist = rec.artistName ?? ""
+        let dur = Int((rec.duration ?? 0).rounded())
+        let cid = "lrclib:\(rec.id ?? 0):\(title):\(dur)"
+        return LyricCandidate(
+            id: cid,
+            title: title,
+            artist: artist,
+            source: "LRCLIB",
+            durationSeconds: dur,
+            syncedLines: synced,
+            plainText: plain
+        )
+    }
+
+    // MARK: - Netease Cloud Music (Great for Korean/K-POP & Japanese Synced LRC)
+
+    private func fetchNeteaseCandidates(query: String) async -> [LyricCandidate] {
+        var comps = URLComponents(string: "https://music.163.com/api/search/get")!
+        comps.queryItems = [
+            URLQueryItem(name: "s", value: query),
+            URLQueryItem(name: "type", value: "1"),
+            URLQueryItem(name: "limit", value: "4"),
+        ]
+        guard let url = comps.url else { return [] }
+        var req = URLRequest(url: url)
+        req.timeoutInterval = 7
+        req.setValue("Mozilla/5.0", forHTTPHeaderField: "User-Agent")
+        req.setValue("https://music.163.com/", forHTTPHeaderField: "Referer")
+
+        guard let (data, resp) = try? await URLSession.shared.data(for: req),
+              let http = resp as? HTTPURLResponse, http.statusCode == 200,
+              let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let result = root["result"] as? [String: Any],
+              let songs = result["songs"] as? [[String: Any]] else {
+            return []
+        }
+
+        var out: [LyricCandidate] = []
+        for song in songs.prefix(3) {
+            guard let sid = song["id"] as? Int else { continue }
+            let name = song["name"] as? String ?? ""
+            let durMs = song["duration"] as? Int ?? 0
+            let artists = (song["artists"] as? [[String: Any]] ?? []).compactMap { $0["name"] as? String }.joined(separator: ", ")
+
+            guard let lyrURL = URL(string: "https://music.163.com/api/song/lyric?id=\(sid)&lv=1&tv=-1") else { continue }
+            var lreq = URLRequest(url: lyrURL)
+            lreq.timeoutInterval = 6
+            lreq.setValue("Mozilla/5.0", forHTTPHeaderField: "User-Agent")
+            lreq.setValue("https://music.163.com/", forHTTPHeaderField: "Referer")
+
+            guard let (ldata, lresp) = try? await URLSession.shared.data(for: lreq),
+                  let lhttp = lresp as? HTTPURLResponse, lhttp.statusCode == 200,
+                  let lroot = try? JSONSerialization.jsonObject(with: ldata) as? [String: Any],
+                  let lrcObj = lroot["lrc"] as? [String: Any],
+                  let lrcText = lrcObj["lyric"] as? String, !lrcText.isEmpty else { continue }
+
+            let lines = parseLRC(lrcText).filter { line in
+                // Strip Chinese metadata credit lines (作词/作曲/编曲) just like PC Klang!
+                let t = line.text
+                return !t.hasPrefix("作词") && !t.hasPrefix("作曲") && !t.hasPrefix("编曲") && !t.hasPrefix("制作人")
+            }
+            guard !lines.isEmpty else { continue }
+            out.append(LyricCandidate(
+                id: "netease:\(sid)",
+                title: name,
+                artist: artists,
+                source: "Netease",
+                durationSeconds: durMs / 1000,
+                syncedLines: lines,
+                plainText: nil
+            ))
+        }
+        return out
+    }
+
+    // MARK: - Ranking & Helpers
+
+    private func rankAndDeduplicate(_ list: [LyricCandidate], targetDuration: Int) -> [LyricCandidate] {
+        var seen = Set<String>()
+        var unique: [LyricCandidate] = []
+        for c in list {
+            let sig = "\(c.source):\(c.title.lowercased()):\(c.durationSeconds):\(c.isSynced)"
+            if !seen.contains(sig) {
+                seen.insert(sig)
+                unique.append(c)
+            }
+        }
+        return unique.sorted { a, b in
+            if a.isSynced != b.isSynced { return a.isSynced }
+            if targetDuration > 0 && a.durationSeconds > 0 && b.durationSeconds > 0 {
+                let da = abs(a.durationSeconds - targetDuration)
+                let db = abs(b.durationSeconds - targetDuration)
+                if abs(da - db) > 3 { return da < db }
+            }
+            return a.source == "LRCLIB" && b.source != "LRCLIB"
+        }.prefix(12).map { $0 }
     }
 
     private func translateBatch(_ text: String) async -> String? {
@@ -125,61 +292,6 @@ actor LyricsService {
             return nil
         }
         return segments.compactMap { $0.first as? String }.joined()
-    }
-
-    private func queryExact(title: String, artist: String, duration: Int) async -> LyricsResult? {
-        var comps = URLComponents(string: "https://lrclib.net/api/get")!
-        var items = [
-            URLQueryItem(name: "track_name", value: title),
-            URLQueryItem(name: "artist_name", value: artist),
-        ]
-        if duration > 0 {
-            items.append(URLQueryItem(name: "duration", value: String(duration)))
-        }
-        comps.queryItems = items
-        guard let url = comps.url else { return nil }
-        var req = URLRequest(url: url)
-        req.timeoutInterval = 10
-        req.setValue("Klang-iOS/1.0 (https://github.com/HangBaaaaae/klang-ios)", forHTTPHeaderField: "User-Agent")
-
-        guard let (data, resp) = try? await URLSession.shared.data(for: req),
-              let http = resp as? HTTPURLResponse, http.statusCode == 200,
-              let decoded = try? JSONDecoder().decode(LRCLibResponse.self, from: data) else {
-            return nil
-        }
-        return buildResult(from: decoded)
-    }
-
-    private func querySearch(query: String) async -> LyricsResult? {
-        var comps = URLComponents(string: "https://lrclib.net/api/search")!
-        comps.queryItems = [URLQueryItem(name: "q", value: query)]
-        guard let url = comps.url else { return nil }
-        var req = URLRequest(url: url)
-        req.timeoutInterval = 10
-        req.setValue("Klang-iOS/1.0 (https://github.com/HangBaaaaae/klang-ios)", forHTTPHeaderField: "User-Agent")
-
-        guard let (data, resp) = try? await URLSession.shared.data(for: req),
-              let http = resp as? HTTPURLResponse, http.statusCode == 200,
-              let decoded = try? JSONDecoder().decode([LRCLibResponse].self, from: data) else {
-            return nil
-        }
-        if let synced = decoded.first(where: { !($0.syncedLyrics ?? "").isEmpty }) {
-            return buildResult(from: synced)
-        }
-        if let plain = decoded.first(where: { !($0.plainLyrics ?? "").isEmpty }) {
-            return buildResult(from: plain)
-        }
-        return nil
-    }
-
-    private func buildResult(from resp: LRCLibResponse) -> LyricsResult {
-        if let synced = resp.syncedLyrics, !synced.isEmpty {
-            let lines = parseLRC(synced)
-            if !lines.isEmpty {
-                return LyricsResult(syncedLines: lines, plainText: resp.plainLyrics, source: "LRCLIB")
-            }
-        }
-        return LyricsResult(syncedLines: [], plainText: resp.plainLyrics, source: "LRCLIB")
     }
 
     private func parseLRC(_ lrc: String) -> [LyricLine] {

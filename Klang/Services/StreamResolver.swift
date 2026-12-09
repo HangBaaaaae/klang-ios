@@ -254,12 +254,19 @@ actor StreamResolver {
         }
         guard !m4aAll.isEmpty else { return nil }
 
+        // Prefer Korean audio track when multi-language audio tracks exist, then original default track
+        let koTracks = m4aAll.filter { fmt in
+            let at = fmt["audioTrack"] as? [String: Any]
+            let aid = (at?["id"] as? String ?? "").lowercased()
+            let dname = (at?["displayName"] as? String ?? "").lowercased()
+            return aid.hasPrefix("ko") || dname.contains("korean") || dname.contains("한국어")
+        }
         let defaultTracks = m4aAll.filter { fmt in
             let at = fmt["audioTrack"] as? [String: Any]
             return (at?["audioIsDefault"] as? Bool) == true
         }
         let nonDubbed = m4aAll.filter { $0["audioTrack"] == nil }
-        let pool = !defaultTracks.isEmpty ? defaultTracks : (!nonDubbed.isEmpty ? nonDubbed : m4aAll)
+        let pool = !koTracks.isEmpty ? koTracks : (!defaultTracks.isEmpty ? defaultTracks : (!nonDubbed.isEmpty ? nonDubbed : m4aAll))
 
         guard let best = pool.max(by: { ($0["bitrate"] as? Int ?? 0) < ($1["bitrate"] as? Int ?? 0) }),
               let urlStr = best["url"] as? String,

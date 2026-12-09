@@ -1,16 +1,47 @@
 import Foundation
 
-/// Lightweight, dependency-free YouTube Music InnerTube (`WEB_REMIX`) client.
-/// Uses verified Korea-compatible playlist/search endpoints so it works reliably both logged-out and logged-in.
+enum SearchFilterMode: String, CaseIterable, Identifiable {
+    case official = "공식 음원"
+    case all = "전체"
+    case liveCover = "라이브 · 커버"
+
+    var id: String { rawValue }
+}
+
+enum HomeMood: String, CaseIterable, Identifiable {
+    case top100 = "TOP 100"
+    case drive = "드라이브"
+    case focus = "집중"
+    case ballad = "새벽 발라드"
+    case kpop = "K-POP"
+    case workout = "운동"
+
+    var id: String { rawValue }
+
+    var searchQuery: String {
+        switch self {
+        case .top100: return ""
+        case .drive: return "신나는 한국 드라이브 인기 노래"
+        case .focus: return "잔잔한 공부 집중 어쿠스틱 로파이 노래"
+        case .ballad: return "한국 감성 새벽 발라드 명곡"
+        case .kpop: return "최신 K-POP 아이돌 히트곡"
+        case .workout: return "운동할 때 듣는 신나는 힙합 댄스곡"
+        }
+    }
+}
+
+/// Lightweight YouTube Music InnerTube (`WEB_REMIX`) client with Korean Official Studio Audio scoring.
+/// Automatically filters out Japanese Ver., Karaoke, MR, Covers, and Sped-Up spam in `.official` mode.
 actor InnertubeService {
     static let shared = InnertubeService()
 
     private let baseURL = "https://music.youtube.com/youtubei/v1"
     private let userAgent = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0.0.0 Safari/537.36"
 
-    // Official YouTube Music Korea Top 100 / Trending / Global Top 100 (verified live on KR IP)
     private let krTopSongsBrowseId = "VLPL4fGSI1pDJn6jXS_Tv_N9B8Z0HTRVJE0m"
     private let krTrendingBrowseId = "VLPL4fGSI1pDJn5S09aId3dUGp40ygUqmPGc"
+
+    private var moodCache: [HomeMood: (tracks: [Track], fetchedAt: Date)] = [:]
 
     private var dynamicClientVersion: String {
         let fmt = DateFormatter()
@@ -66,15 +97,129 @@ actor InnertubeService {
         return json
     }
 
-    // MARK: - Search Songs (Unfiltered KR-compatible query -> instant ~20 tracks)
+    // MARK: - Search Songs with Korean Official Studio Audio Scorer
 
-    func searchSongs(query: String) async throws -> [Track] {
+    private struct ScoredCandidate {
+        let track: Track
+        let isOfficialATV: Bool
+        let score: Int
+        let originalIndex: Int
+    }
+
+    func searchSongs(query: String, mode: SearchFilterMode = .official) async throws -> [Track] {
         let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return [] }
 
-        let json = try await post("search", body: ["query": trimmed])
-        let tracks = deduplicate(extractTracks(from: json))
-        return Array(tracks.prefix(30))
+        let apiQuery = (mode == .liveCover && !trimmed.localizedCaseInsensitiveContains("live") && !trimmed.contains("라이브") && !trimmed.contains("커버"))
+            ? "\(trimmed) 라이브"
+            : trimmed
+
+        let json = try await post("search", body: ["query": apiQuery])
+        let raw = extractCandidates(from: json)
+        let deduped = deduplicateCandidates(raw)
+
+        let ranked = scoreAndFilter(deduped, query: trimmed, mode: mode)
+        return Array(ranked.prefix(30))
+    }
+
+    private func scoreAndFilter(_ candidates: [(track: Track, isATV: Bool)], query: String, mode: SearchFilterMode) -> [Track] {
+        let qLower = query.lowercased()
+        let userWantsJapanese = containsJapaneseKana(query)
+            || qLower.contains("일본") || qLower.contains("jp") || qLower.contains("japan") || qLower.contains("j-pop") || qLower.contains("jpop")
+        let userWantsKaraoke = qLower.contains("노래방") || qLower.contains("mr") || qLower.contains("inst") || qLower.contains("반주") || qLower.contains("karaoke")
+        let userWantsCoverOrLive = qLower.contains("커버") || qLower.contains("cover") || qLower.contains("라이브") || qLower.contains("live") || qLower.contains("remix") || qLower.contains("리믹스")
+
+        let jpMarkers = [
+            "japanese ver", "jp ver", "jpn ver", "japan ver", "(jp)", "[jp]",
+            "japanese version", "日本語", "日文", "-jp-", "ver. jp", "ver.jp",
+        ]
+        let karaokeMarkers = [
+            "노래방", "tj노래방", "금영", "karaoke", "(mr)", "[mr]", " mr ",
+            "instrumental", "(inst", "[inst", "반주", "1시간", "모음", "플레이리스트",
+            "sped up", "slowed", "nightcore", "가사 영상", "lyric video", "color coded",
+            "직캠", "fancam", "에피소드",
+        ]
+        let liveCoverMarkers = [
+            "cover", "커버", "live", "라이브", "킬링보이스", "it's live", "잇츠라이브",
+            "tiny desk", "콘서트", "concert", "무대", "직캠", "fancam", "acoustic ver",
+        ]
+        let officialLabels = [
+            "topic", "official", "hybe", "smtown", "jyp", "yg", "starship",
+            "edam", "ador", "stone music", "1thek", "genie", "kakao", "pledis",
+            "belift", "source music", "theblacklabel", "antenna", "aomg", "vevo",
+        ]
+
+        var scored: [ScoredCandidate] = []
+        for (idx, item) in candidates.enumerated() {
+            let t = item.track
+            let tLower = t.title.lowercased()
+            let aLower = t.artist.lowercased()
+            let combined = "\(tLower) \(aLower)"
+
+            let isJPVer = jpMarkers.contains(where: { tLower.contains($0) })
+                || (!userWantsJapanese && containsJapaneseKana(t.title) && !containsHangul(t.title))
+            let isKaraoke = karaokeMarkers.contains(where: { combined.contains($0) })
+            let isLiveOrCover = liveCoverMarkers.contains(where: { tLower.contains($0) })
+
+            var score = 0
+            if item.isATV { score += 20 }
+            if officialLabels.contains(where: { aLower.contains($0) }) { score += 10 }
+            if tLower.contains("official audio") { score += 8 }
+            if tLower.contains("[mv]") || tLower.contains("(mv)") || tLower.contains("m/v") || tLower.contains("official video") {
+                score -= 4
+            }
+
+            switch mode {
+            case .official:
+                if isJPVer && !userWantsJapanese { score -= 34 }
+                if isKaraoke && !userWantsKaraoke { score -= 30 }
+                if isLiveOrCover && !userWantsCoverOrLive { score -= 14 }
+                if containsHangul(query) && containsHangul(t.title) { score += 5 }
+            case .all:
+                if isJPVer && !userWantsJapanese { score -= 12 }
+                if isKaraoke && !userWantsKaraoke { score -= 12 }
+            case .liveCover:
+                if isLiveOrCover { score += 18 }
+                if isKaraoke && !userWantsKaraoke { score -= 24 }
+                if isJPVer && !userWantsJapanese { score -= 18 }
+            }
+
+            scored.append(ScoredCandidate(track: t, isOfficialATV: item.isATV, score: score, originalIndex: idx))
+        }
+
+        if mode == .official {
+            let clean = scored.filter { $0.score > -18 }
+            let pool = clean.count >= 3 ? clean : scored
+            return pool.sorted {
+                if $0.score != $1.score { return $0.score > $1.score }
+                return $0.originalIndex < $1.originalIndex
+            }.map(\.track)
+        }
+
+        return scored.sorted {
+            if $0.score != $1.score { return $0.score > $1.score }
+            return $0.originalIndex < $1.originalIndex
+        }.map(\.track)
+    }
+
+    private func containsJapaneseKana(_ text: String) -> Bool {
+        for scalar in text.unicodeScalars {
+            let v = scalar.value
+            if (0x3040...0x309F).contains(v) || (0x30A0...0x30FF).contains(v) {
+                return true
+            }
+        }
+        return false
+    }
+
+    private func containsHangul(_ text: String) -> Bool {
+        for scalar in text.unicodeScalars {
+            let v = scalar.value
+            if (0xAC00...0xD7A3).contains(v) || (0x3131...0x318E).contains(v) {
+                return true
+            }
+        }
+        return false
     }
 
     // MARK: - Search Suggestions
@@ -98,25 +243,45 @@ actor InnertubeService {
         return Array(NSOrderedSet(array: results).compactMap { $0 as? String }.prefix(6))
     }
 
-    // MARK: - Korea Top 100 & Personalized Home Picks
+    // MARK: - Korea Top 100 & Mood Curated Feeds
+
+    func fetchMoodFeed(_ mood: HomeMood, force: Bool = false) async throws -> [Track] {
+        if !force, let cached = moodCache[mood], Date().timeIntervalSince(cached.fetchedAt) < 15 * 60 {
+            return cached.tracks
+        }
+        let tracks: [Track]
+        if mood == .top100 {
+            tracks = try await fetchKoreaCharts()
+        } else {
+            tracks = try await searchSongs(query: mood.searchQuery, mode: .official)
+        }
+        if !tracks.isEmpty {
+            moodCache[mood] = (tracks, Date())
+        }
+        return tracks
+    }
 
     func fetchKoreaCharts() async throws -> [Track] {
         for bid in [krTopSongsBrowseId, krTrendingBrowseId] {
             if let json = try? await post("browse", body: ["browseId": bid], authenticated: false) {
-                let tracks = deduplicate(extractTracks(from: json))
-                if !tracks.isEmpty {
-                    return Array(tracks.prefix(50))
+                let raw = deduplicateCandidates(extractCandidates(from: json))
+                // Filter out any stray JP Ver. entries even inside chart feeds
+                let clean = raw.map(\.track).filter { t in
+                    let l = t.title.lowercased()
+                    return !l.contains("japanese ver") && !l.contains("jp ver")
+                }
+                if !clean.isEmpty {
+                    return Array(clean.prefix(50))
                 }
             }
         }
-        // Last resort: search popular Korean music
-        return try await searchSongs(query: "한국 인기 노래 TOP 100")
+        return try await searchSongs(query: "한국 인기 노래 TOP 100", mode: .official)
     }
 
     func fetchHomePicks() async throws -> [Track] {
         if KeychainAuthStore.shared.authHeadersSnapshot() != nil,
            let json = try? await post("browse", body: ["browseId": "FEmusic_home"], authenticated: true) {
-            let tracks = deduplicate(extractTracks(from: json))
+            let tracks = deduplicateCandidates(extractCandidates(from: json)).map(\.track)
             if tracks.count >= 5 {
                 return Array(tracks.prefix(40))
             }
@@ -129,7 +294,7 @@ actor InnertubeService {
     func fetchAccountLikedSongs() async throws -> [Track] {
         for bid in ["VLLM", "FEmusic_liked_videos"] {
             if let json = try? await post("browse", body: ["browseId": bid], authenticated: true) {
-                let tracks = deduplicate(extractTracks(from: json))
+                let tracks = deduplicateCandidates(extractCandidates(from: json)).map(\.track)
                 if !tracks.isEmpty {
                     return Array(tracks.prefix(150))
                 }
@@ -163,7 +328,7 @@ actor InnertubeService {
     func fetchPlaylistTracks(browseId: String) async throws -> [Track] {
         let normalized = browseId.hasPrefix("VL") ? browseId : "VL\(browseId)"
         let json = try await post("browse", body: ["browseId": normalized], authenticated: true)
-        return deduplicate(extractTracks(from: json))
+        return deduplicateCandidates(extractCandidates(from: json)).map(\.track)
     }
 
     // MARK: - Radio / Up Next Queue
@@ -192,13 +357,12 @@ actor InnertubeService {
                     thumbnailURL: thumb
                 ))
             }
-            let filtered = deduplicate(out).filter { $0.videoId != seedVideoId }
+            let filtered = deduplicateTracks(out).filter { $0.videoId != seedVideoId }
             if !filtered.isEmpty {
                 return filtered
             }
         }
-        // Fallback: find related songs by the same artist
-        if !seedArtist.isEmpty, let related = try? await searchSongs(query: seedArtist) {
+        if !seedArtist.isEmpty, let related = try? await searchSongs(query: seedArtist, mode: .official) {
             return Array(related.filter { $0.videoId != seedVideoId }.prefix(12))
         }
         return []
@@ -206,25 +370,25 @@ actor InnertubeService {
 
     // MARK: - Recursive JSON Parsers
 
-    private func extractTracks(from root: Any) -> [Track] {
-        var tracks: [Track] = []
+    private func extractCandidates(from root: Any) -> [(track: Track, isATV: Bool)] {
+        var out: [(track: Track, isATV: Bool)] = []
 
         findObjects(named: "musicResponsiveListItemRenderer", in: root) { obj in
-            if let t = parseResponsiveItem(obj) {
-                tracks.append(t)
+            if let item = parseResponsiveItem(obj) {
+                out.append(item)
             }
         }
 
         findObjects(named: "musicTwoRowItemRenderer", in: root) { obj in
-            if let t = parseTwoRowItem(obj) {
-                tracks.append(t)
+            if let item = parseTwoRowItem(obj) {
+                out.append(item)
             }
         }
 
-        return tracks
+        return out
     }
 
-    private func parseResponsiveItem(_ obj: [String: Any]) -> Track? {
+    private func parseResponsiveItem(_ obj: [String: Any]) -> (track: Track, isATV: Bool)? {
         var videoId: String?
 
         if let pd = obj["playlistItemData"] as? [String: Any],
@@ -254,8 +418,10 @@ actor InnertubeService {
             }
         }
 
+        let isATV = containsString("MUSIC_VIDEO_TYPE_ATV", in: obj["overlay"])
+            || containsString("MUSIC_VIDEO_TYPE_ATV", in: obj["flexColumns"])
         let thumb = extractBestThumbnail(obj["thumbnail"])
-        return Track(
+        let track = Track(
             videoId: vid,
             title: title,
             artist: artist.isEmpty ? "YouTube Music" : artist,
@@ -263,9 +429,10 @@ actor InnertubeService {
             durationSeconds: durationSec,
             thumbnailURL: thumb
         )
+        return (track, isATV)
     }
 
-    private func parseTwoRowItem(_ obj: [String: Any]) -> Track? {
+    private func parseTwoRowItem(_ obj: [String: Any]) -> (track: Track, isATV: Bool)? {
         guard let nav = obj["navigationEndpoint"] as? [String: Any],
               let we = nav["watchEndpoint"] as? [String: Any],
               let vid = we["videoId"] as? String, vid.count >= 8 else {
@@ -277,7 +444,24 @@ actor InnertubeService {
         let parts = sub.components(separatedBy: " • ").map { $0.trimmingCharacters(in: .whitespaces) }
         let artist = parts.first(where: { !$0.isEmpty && $0 != "노래" && $0 != "동영상" && $0 != "Song" }) ?? "YouTube Music"
         let thumb = extractBestThumbnail(obj["thumbnailRenderer"])
-        return Track(videoId: vid, title: title, artist: artist, album: "", durationSeconds: 0, thumbnailURL: thumb)
+        let isATV = containsString("MUSIC_VIDEO_TYPE_ATV", in: we)
+        let track = Track(videoId: vid, title: title, artist: artist, album: "", durationSeconds: 0, thumbnailURL: thumb)
+        return (track, isATV)
+    }
+
+    private func containsString(_ needle: String, in node: Any?) -> Bool {
+        guard let node else { return false }
+        if let s = node as? String { return s == needle }
+        if let dict = node as? [String: Any] {
+            for (_, v) in dict {
+                if containsString(needle, in: v) { return true }
+            }
+        } else if let arr = node as? [Any] {
+            for item in arr {
+                if containsString(needle, in: item) { return true }
+            }
+        }
+        return false
     }
 
     private func flexColText(_ cols: [[String: Any]], index: Int) -> String? {
@@ -400,7 +584,17 @@ actor InnertubeService {
         return 0
     }
 
-    private func deduplicate(_ list: [Track]) -> [Track] {
+    private func deduplicateCandidates(_ list: [(track: Track, isATV: Bool)]) -> [(track: Track, isATV: Bool)] {
+        var seen = Set<String>()
+        var res: [(track: Track, isATV: Bool)] = []
+        for item in list where !seen.contains(item.track.videoId) {
+            seen.insert(item.track.videoId)
+            res.append(item)
+        }
+        return res
+    }
+
+    private func deduplicateTracks(_ list: [Track]) -> [Track] {
         var seen = Set<String>()
         var res: [Track] = []
         for t in list where !seen.contains(t.videoId) {

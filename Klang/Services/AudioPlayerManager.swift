@@ -19,13 +19,16 @@ final class AudioPlayerManager: ObservableObject {
     @Published var playbackRate: Float = 1.0
     @Published var errorMessage: String?
 
-    // Lyrics & Translation & Per-Track Sync Offset
-    @Published var lyrics: LyricsResult?
+    // Lyrics Multi-Candidate Selection, Translation & Per-Track Sync Offset
+    @Published var lyricCandidates: [LyricCandidate] = []
+    @Published var selectedLyrics: LyricCandidate?
     @Published var isLoadingLyrics: Bool = false
     @Published var lyricsOffsetSeconds: Double = 0.0
     @Published var showLyricsTranslation: Bool = false
     @Published var translatedLines: [String] = []
     @Published var isTranslatingLyrics: Bool = false
+
+    private let lyricsChoiceKeyPrefix = "klang_lyr_choice_"
 
     // Sleep Timer
     @Published var sleepSecondsRemaining: Int?
@@ -97,6 +100,15 @@ final class AudioPlayerManager: ObservableObject {
         guard index >= 0 && index < queue.count else { return }
         currentIndex = index
         startTrack(queue[index])
+    }
+
+    func playShuffled(_ list: [Track]) {
+        guard !list.isEmpty else { return }
+        let shuffled = list.shuffled()
+        isShuffled = true
+        queue = shuffled
+        currentIndex = 0
+        startTrack(shuffled[0])
     }
 
     func togglePlayPause() {
@@ -249,6 +261,34 @@ final class AudioPlayerManager: ObservableObject {
         UserDefaults.standard.removeObject(forKey: lyricsOffsetKeyPrefix + vid)
     }
 
+    func selectLyricCandidate(_ candidate: LyricCandidate) {
+        selectedLyrics = candidate
+        translatedLines = []
+        if let vid = currentTrack?.videoId {
+            UserDefaults.standard.set(candidate.id, forKey: lyricsChoiceKeyPrefix + vid)
+        }
+        runTranslationIfNeeded()
+    }
+
+    func searchLyricsManually(query: String) {
+        guard let track = currentTrack else { return }
+        let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        isLoadingLyrics = true
+        lyricsTask?.cancel()
+        lyricsTask = Task { [weak self] in
+            let list = await LyricsService.shared.fetchCandidates(for: track, customQuery: trimmed)
+            guard !Task.isCancelled else { return }
+            self?.lyricCandidates = list
+            if let first = list.first {
+                self?.selectedLyrics = first
+                self?.translatedLines = []
+                self?.runTranslationIfNeeded()
+            }
+            self?.isLoadingLyrics = false
+        }
+    }
+
     func toggleLyricsTranslation() {
         showLyricsTranslation.toggle()
         if showLyricsTranslation {
@@ -258,21 +298,44 @@ final class AudioPlayerManager: ObservableObject {
 
     private func runTranslationIfNeeded() {
         guard showLyricsTranslation,
-              let track = currentTrack,
-              let lyr = lyrics,
+              let lyr = selectedLyrics,
               lyr.isSynced,
               lyr.needsKoreanTranslation else { return }
 
         translateTask?.cancel()
         isTranslatingLyrics = true
         let lines = lyr.syncedLines.map(\.text)
-        let vid = track.videoId
+        let cid = lyr.id
         translateTask = Task { [weak self] in
-            let tr = await LyricsService.shared.translateLinesToKorean(videoId: vid, lines: lines)
+            let tr = await LyricsService.shared.translateLinesToKorean(candidateId: cid, lines: lines)
             guard !Task.isCancelled else { return }
             self?.translatedLines = tr
             self?.isTranslatingLyrics = false
         }
+    }
+
+    /// Returns the current active line & next line for the 2-line Cover Mode lyric preview.
+    var liveLyricPreviewPair: (current: String, next: String)? {
+        guard let lyr = selectedLyrics, lyr.isSynced else { return nil }
+        let t = currentTime + lyricsOffsetSeconds
+        var activeIdx: Int?
+        for (idx, line) in lyr.syncedLines.enumerated() {
+            if line.timeSeconds <= t + 0.15 {
+                activeIdx = idx
+            } else {
+                break
+            }
+        }
+        if let idx = activeIdx {
+            let cur = lyr.syncedLines[idx].text
+            let nxt = (idx + 1 < lyr.syncedLines.count) ? lyr.syncedLines[idx + 1].text : ""
+            return (cur, nxt)
+        }
+        // Before first vocal line starts, show the opening line softly
+        if let first = lyr.syncedLines.first {
+            return ("", first.text)
+        }
+        return nil
     }
 
     // MARK: - Core Streaming (Offline-First) + C99 Studio DSP Tap
@@ -289,7 +352,8 @@ final class AudioPlayerManager: ObservableObject {
         currentTime = 0
         duration = Double(track.durationSeconds)
         artworkImage = nil
-        lyrics = nil
+        lyricCandidates = []
+        selectedLyrics = nil
         translatedLines = []
         isTranslatingLyrics = false
         lyricsOffsetSeconds = UserDefaults.standard.double(forKey: lyricsOffsetKeyPrefix + track.videoId)
@@ -414,10 +478,16 @@ final class AudioPlayerManager: ObservableObject {
 
     private func loadLyricsForTrack(_ track: Track) {
         isLoadingLyrics = true
+        let savedChoiceId = UserDefaults.standard.string(forKey: lyricsChoiceKeyPrefix + track.videoId)
         lyricsTask = Task { [weak self] in
-            let result = await LyricsService.shared.fetchLyrics(for: track)
+            let list = await LyricsService.shared.fetchCandidates(for: track)
             guard !Task.isCancelled else { return }
-            self?.lyrics = result
+            self?.lyricCandidates = list
+            if let savedChoiceId, let matched = list.first(where: { $0.id == savedChoiceId }) {
+                self?.selectedLyrics = matched
+            } else {
+                self?.selectedLyrics = list.first
+            }
             self?.isLoadingLyrics = false
             self?.runTranslationIfNeeded()
         }

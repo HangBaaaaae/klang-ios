@@ -28,8 +28,8 @@ targets:
         GENERATE_INFOPLIST_FILE: NO
         PRODUCT_NAME: Klang
         PRODUCT_BUNDLE_IDENTIFIER: dev.hangbaaaae.klang
-        MARKETING_VERSION: "1.3.0"
-        CURRENT_PROJECT_VERSION: "14"
+        MARKETING_VERSION: "2.0.0"
+        CURRENT_PROJECT_VERSION: "20"
         SWIFT_VERSION: "5.10"
         SWIFT_OBJC_BRIDGING_HEADER: Klang/DSP/Klang-Bridging-Header.h
         ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon

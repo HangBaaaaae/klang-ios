@@ -183,6 +183,7 @@ struct TrackRow: View {
     let isCurrent: Bool
     let isPlaying: Bool
     let isLiked: Bool
+    var rank: Int? = nil
     var playlists: [UserPlaylist] = []
     var showDivider: Bool = true
     let onTap: () -> Void
@@ -190,6 +191,7 @@ struct TrackRow: View {
     let onAddToQueue: () -> Void
     let onToggleLike: () -> Void
     var onAddToPlaylist: ((UUID) -> Void)? = nil
+    var onMore: (() -> Void)? = nil
 
     @ObservedObject private var offline = OfflineDownloadManager.shared
 
@@ -198,12 +200,20 @@ struct TrackRow: View {
         let downloading = offline.isDownloading(track.videoId)
 
         VStack(spacing: 0) {
-            HStack(spacing: 13) {
+            HStack(spacing: 12) {
                 Button {
                     KlangHaptics.light()
                     onTap()
                 } label: {
-                    HStack(spacing: 13) {
+                    HStack(spacing: 12) {
+                        if let rank {
+                            Text("\(rank)")
+                                .font(.system(size: rank <= 3 ? 17 : 15, weight: rank <= 3 ? .heavy : .bold))
+                                .foregroundStyle(rank <= 3 ? KlangTheme.accent : Color.white.opacity(0.58))
+                                .monospacedDigit()
+                                .frame(width: 24, alignment: .center)
+                        }
+
                         ZStack {
                             ArtworkImage(url: track.highResArtworkURL, size: 50, cornerRadius: 10)
                             if isCurrent {
@@ -250,60 +260,73 @@ struct TrackRow: View {
                 }
                 .buttonStyle(.plain)
 
-                // Clean discoverable "⋯" menu (replaces noisy row of 30 hollow hearts)
-                Menu {
-                    Button(action: {
-                        KlangHaptics.light()
-                        onToggleLike()
-                    }) {
-                        Label(isLiked ? "좋아요 취소" : "좋아요", systemImage: isLiked ? "heart.slash" : "heart")
+                if let onMore {
+                    Button {
+                        KlangHaptics.selection()
+                        onMore()
+                    } label: {
+                        Image(systemName: "ellipsis")
+                            .font(.system(size: 15, weight: .semibold))
+                            .foregroundStyle(KlangTheme.textMuted)
+                            .frame(width: 36, height: 44)
+                            .contentShape(Rectangle())
                     }
-                    Button(action: onPlayNext) {
-                        Label("바로 다음에 재생", systemImage: "text.insert")
-                    }
-                    Button(action: onAddToQueue) {
-                        Label("재생 목록에 추가", systemImage: "text.append")
-                    }
-                    if !playlists.isEmpty, let onAddToPlaylist {
-                        Menu {
-                            ForEach(playlists) { pl in
-                                Button(pl.name) { onAddToPlaylist(pl.id) }
+                    .buttonStyle(.plain)
+                } else {
+                    Menu {
+                        Button(action: {
+                            KlangHaptics.light()
+                            onToggleLike()
+                        }) {
+                            Label(isLiked ? "좋아요 취소" : "좋아요", systemImage: isLiked ? "heart.slash" : "heart")
+                        }
+                        Button(action: onPlayNext) {
+                            Label("바로 다음에 재생", systemImage: "text.insert")
+                        }
+                        Button(action: onAddToQueue) {
+                            Label("재생 목록에 추가", systemImage: "text.append")
+                        }
+                        if !playlists.isEmpty, let onAddToPlaylist {
+                            Menu {
+                                ForEach(playlists) { pl in
+                                    Button(pl.name) { onAddToPlaylist(pl.id) }
+                                }
+                            } label: {
+                                Label("플레이리스트에 담기", systemImage: "plus.rectangle.on.folder")
                             }
-                        } label: {
-                            Label("플레이리스트에 담기", systemImage: "plus.rectangle.on.folder")
                         }
+                        Divider()
+                        if downloaded {
+                            Button(role: .destructive) {
+                                offline.delete(videoId: track.videoId)
+                            } label: {
+                                Label("오프라인 저장 삭제", systemImage: "trash")
+                            }
+                        } else {
+                            Button {
+                                offline.download(track)
+                            } label: {
+                                Label("오프라인 저장", systemImage: "arrow.down.circle")
+                            }
+                        }
+                    } label: {
+                        Image(systemName: "ellipsis")
+                            .font(.system(size: 15, weight: .semibold))
+                            .foregroundStyle(KlangTheme.textMuted)
+                            .frame(width: 36, height: 44)
+                            .contentShape(Rectangle())
                     }
-                    Divider()
-                    if downloaded {
-                        Button(role: .destructive) {
-                            offline.delete(videoId: track.videoId)
-                        } label: {
-                            Label("오프라인 저장 삭제", systemImage: "trash")
-                        }
-                    } else {
-                        Button {
-                            offline.download(track)
-                        } label: {
-                            Label("오프라인 저장", systemImage: "arrow.down.circle")
-                        }
-                    }
-                } label: {
-                    Image(systemName: "ellipsis")
-                        .font(.system(size: 15, weight: .semibold))
-                        .foregroundStyle(KlangTheme.textMuted)
-                        .frame(width: 36, height: 44)
-                        .contentShape(Rectangle())
                 }
             }
             .padding(.vertical, 7)
-            .padding(.leading, 20)
+            .padding(.leading, rank != nil ? 16 : 20)
             .padding(.trailing, 10)
 
             if showDivider {
                 Rectangle()
                     .fill(Color.white.opacity(0.06))
                     .frame(height: 0.5)
-                    .padding(.leading, 83)
+                    .padding(.leading, rank != nil ? 114 : 82)
                     .padding(.trailing, 20)
             }
         }
