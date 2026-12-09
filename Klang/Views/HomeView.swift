@@ -51,6 +51,7 @@ struct HomeView: View {
                                         Spacer(minLength: 2)
                                     }
                                     .padding(6)
+                                    .frame(height: 60)
                                     .background(
                                         RoundedRectangle(cornerRadius: 12, style: .continuous)
                                             .fill(KlangTheme.surface)
@@ -134,7 +135,7 @@ struct HomeView: View {
                         }
                     }
 
-                    Spacer(minLength: 96)
+                    Spacer(minLength: 16)
                 }
             }
             .background(KlangTheme.canvas.ignoresSafeArea())

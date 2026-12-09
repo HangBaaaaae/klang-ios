@@ -1,5 +1,7 @@
 import SwiftUI
 
+/// Immersive full-screen Now Playing & Synced Lyrics view sized strictly for iPhone 17 Pro (402×874 pt).
+/// Uses clipped GeometryReader `.background` so blurred artwork NEVER expands layout width beyond 402 pt.
 struct NowPlayingView: View {
     @ObservedObject var player: AudioPlayerManager
     @ObservedObject var library: LibraryStore
@@ -15,80 +17,57 @@ struct NowPlayingView: View {
     private let speedChoices: [Float] = [0.75, 1.0, 1.25, 1.5, 2.0]
 
     var body: some View {
-        ZStack {
-            // Full-bleed dreamy ambient color wash from album artwork
-            KlangTheme.canvas.ignoresSafeArea()
-            if let track = player.currentTrack {
-                AsyncImage(url: track.highResArtworkURL) { phase in
-                    if case .success(let img) = phase {
-                        img
-                            .resizable()
-                            .scaledToFill()
-                            .blur(radius: 74)
-                            .opacity(0.42)
-                            .ignoresSafeArea()
-                    }
-                }
-                LinearGradient(
-                    colors: [
-                        KlangTheme.canvas.opacity(0.24),
-                        KlangTheme.canvas.opacity(0.76),
-                        KlangTheme.canvas.opacity(0.96),
-                    ],
-                    startPoint: .top,
-                    endPoint: .bottom
-                )
-                .ignoresSafeArea()
+        VStack(spacing: 0) {
+            if mode == 0 {
+                coverModeLayout
+            } else if mode == 1 {
+                lyricsModeLayout
+            } else {
+                queueModeLayout
             }
 
-            VStack(spacing: 0) {
-                if mode == 0 {
-                    coverModeLayout
-                } else if mode == 1 {
-                    lyricsModeLayout
-                } else {
-                    queueModeLayout
+            // Minimalist 3-Icon Bottom Row (Apple Music Style): Lyrics · EQ · Queue
+            HStack(spacing: 64) {
+                Button {
+                    withAnimation(.easeInOut(duration: 0.2)) {
+                        mode = (mode == 1) ? 0 : 1
+                    }
+                } label: {
+                    Image(systemName: mode == 1 ? "quote.bubble.fill" : "quote.bubble")
+                        .font(.system(size: 20, weight: .semibold))
+                        .foregroundStyle(mode == 1 ? .white : KlangTheme.textSecondary)
+                        .frame(width: 44, height: 40)
                 }
+                .buttonStyle(.plain)
 
-                // Minimalist 3-Icon Bottom Row (Apple Music Style): Lyrics · EQ · Queue
-                HStack(spacing: 62) {
-                    Button {
-                        withAnimation(.easeInOut(duration: 0.22)) {
-                            mode = (mode == 1) ? 0 : 1
-                        }
-                    } label: {
-                        Image(systemName: mode == 1 ? "quote.bubble.fill" : "quote.bubble")
-                            .font(.system(size: 19, weight: .semibold))
-                            .foregroundStyle(mode == 1 ? .white : KlangTheme.textSecondary)
-                            .frame(width: 42, height: 38)
-                    }
-                    .buttonStyle(.plain)
-
-                    Button {
-                        showEQ = true
-                    } label: {
-                        Image(systemName: "slider.vertical.3")
-                            .font(.system(size: 19, weight: .semibold))
-                            .foregroundStyle(player.dsp.enabled ? KlangTheme.accent : KlangTheme.textSecondary)
-                            .frame(width: 42, height: 38)
-                    }
-                    .buttonStyle(.plain)
-
-                    Button {
-                        withAnimation(.easeInOut(duration: 0.22)) {
-                            mode = (mode == 2) ? 0 : 2
-                        }
-                    } label: {
-                        Image(systemName: "list.bullet")
-                            .font(.system(size: 19, weight: .semibold))
-                            .foregroundStyle(mode == 2 ? .white : KlangTheme.textSecondary)
-                            .frame(width: 42, height: 38)
-                    }
-                    .buttonStyle(.plain)
+                Button {
+                    showEQ = true
+                } label: {
+                    Image(systemName: "slider.vertical.3")
+                        .font(.system(size: 20, weight: .semibold))
+                        .foregroundStyle(player.dsp.enabled ? KlangTheme.accent : KlangTheme.textSecondary)
+                        .frame(width: 44, height: 40)
                 }
-                .padding(.top, 8)
-                .padding(.bottom, 16)
+                .buttonStyle(.plain)
+
+                Button {
+                    withAnimation(.easeInOut(duration: 0.2)) {
+                        mode = (mode == 2) ? 0 : 2
+                    }
+                } label: {
+                    Image(systemName: "list.bullet")
+                        .font(.system(size: 20, weight: .semibold))
+                        .foregroundStyle(mode == 2 ? .white : KlangTheme.textSecondary)
+                        .frame(width: 44, height: 40)
+                }
+                .buttonStyle(.plain)
             }
+            .padding(.top, 6)
+            .padding(.bottom, 12)
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .background {
+            ambientBackdrop
         }
         .sheet(isPresented: $showEQ) {
             EqualizerSheet(dsp: player.dsp)
@@ -97,195 +76,254 @@ struct NowPlayingView: View {
         }
     }
 
-    // MARK: - Mode 0: Cover Mode (Mockup Left)
+    // Properly clipped background layer — ZERO impact on foreground layout width!
+    private var ambientBackdrop: some View {
+        GeometryReader { geo in
+            ZStack {
+                KlangTheme.canvas
+                if let track = player.currentTrack {
+                    AsyncImage(url: track.highResArtworkURL) { phase in
+                        if case .success(let img) = phase {
+                            img
+                                .resizable()
+                                .aspectRatio(contentMode: .fill)
+                                .frame(width: geo.size.width, height: geo.size.height)
+                                .blur(radius: 72)
+                                .opacity(0.42)
+                                .clipped()
+                        }
+                    }
+                }
+                LinearGradient(
+                    colors: [
+                        KlangTheme.canvas.opacity(0.26),
+                        KlangTheme.canvas.opacity(0.76),
+                        KlangTheme.canvas.opacity(0.97),
+                    ],
+                    startPoint: .top,
+                    endPoint: .bottom
+                )
+            }
+            .frame(width: geo.size.width, height: geo.size.height)
+            .clipped()
+        }
+        .ignoresSafeArea()
+    }
+
+    // MARK: - Mode 0: Cover Mode (Exact 402×874 iPhone 17 Pro Proportions)
 
     private var coverModeLayout: some View {
-        VStack(spacing: 16) {
-            Capsule()
-                .fill(Color.white.opacity(0.28))
-                .frame(width: 38, height: 4)
-                .padding(.top, 10)
+        GeometryReader { geo in
+            let artSize = min(geo.size.width - 52, geo.size.height * 0.48, 350)
 
-            HStack {
-                Button { dismiss() } label: {
-                    Image(systemName: "chevron.down")
-                        .font(.system(size: 18, weight: .bold))
-                        .foregroundStyle(KlangTheme.textSecondary)
-                        .frame(width: 38, height: 38)
-                }
-                .buttonStyle(.plain)
+            VStack(spacing: 0) {
+                // Top Drag Handle + Minimal Controls
+                Capsule()
+                    .fill(Color.white.opacity(0.28))
+                    .frame(width: 38, height: 4)
+                    .padding(.top, 6)
 
-                Spacer()
-
-                if let timerText = player.sleepTimerBadgeText {
-                    Label(timerText, systemImage: "moon.zzz")
-                        .font(.system(size: 11, weight: .bold))
-                        .foregroundStyle(KlangTheme.accent)
-                        .monospacedDigit()
-                        .padding(.horizontal, 10)
-                        .padding(.vertical, 4)
-                        .background(Capsule().fill(KlangTheme.accent.opacity(0.16)))
-                }
-
-                Spacer()
-
-                moreMenu
-            }
-            .padding(.horizontal, 18)
-
-            Spacer(minLength: 6)
-
-            // Large Centered Album Artwork with Horizontal Swipe Next/Prev
-            if let track = player.currentTrack {
-                ArtworkImage(url: track.highResArtworkURL, size: 312, cornerRadius: 20)
-                    .shadow(color: .black.opacity(0.55), radius: 28, y: 14)
-                    .scaleEffect(player.isPlaying ? 1.0 : 0.94)
-                    .offset(x: artworkDragOffset)
-                    .animation(.spring(response: 0.4, dampingFraction: 0.78), value: player.isPlaying)
-                    .gesture(
-                        DragGesture(minimumDistance: 24)
-                            .onChanged { val in
-                                artworkDragOffset = val.translation.width * 0.35
-                            }
-                            .onEnded { val in
-                                withAnimation(.spring(response: 0.32, dampingFraction: 0.8)) {
-                                    artworkDragOffset = 0
-                                }
-                                if val.translation.width < -65 {
-                                    player.nextTrack(userInitiated: true)
-                                } else if val.translation.width > 65 {
-                                    player.previousTrack()
-                                }
-                            }
-                    )
-            }
-
-            Spacer(minLength: 8)
-
-            if let err = player.errorMessage {
-                Text(err)
-                    .font(.system(size: 12, weight: .semibold))
-                    .foregroundStyle(Color(red: 1.0, green: 0.55, blue: 0.60))
-                    .padding(.horizontal, 14)
-                    .padding(.vertical, 5)
-                    .background(Capsule().fill(Color.red.opacity(0.18)))
-            }
-
-            // Title + Artist + Coral Heart
-            if let track = player.currentTrack {
-                HStack(alignment: .center, spacing: 12) {
-                    VStack(alignment: .leading, spacing: 3) {
-                        Text(track.title)
-                            .font(.system(size: 21, weight: .heavy))
-                            .foregroundStyle(.white)
-                            .lineLimit(1)
-                        Text(track.artist)
-                            .font(.system(size: 15, weight: .medium))
+                HStack {
+                    Button { dismiss() } label: {
+                        Image(systemName: "chevron.down")
+                            .font(.system(size: 18, weight: .bold))
                             .foregroundStyle(KlangTheme.textSecondary)
-                            .lineLimit(1)
+                            .frame(width: 38, height: 38)
                     }
+                    .buttonStyle(.plain)
+
                     Spacer()
-                    Button {
-                        library.toggleLike(track)
-                    } label: {
-                        let liked = library.isLiked(track)
-                        Image(systemName: liked ? "heart.fill" : "heart")
-                            .font(.system(size: 22, weight: .semibold))
-                            .foregroundStyle(liked ? KlangTheme.accent : KlangTheme.textSecondary)
-                            .frame(width: 40, height: 40)
+
+                    if let timerText = player.sleepTimerBadgeText {
+                        Label(timerText, systemImage: "moon.zzz")
+                            .font(.system(size: 11, weight: .bold))
+                            .foregroundStyle(KlangTheme.accent)
+                            .monospacedDigit()
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 4)
+                            .background(Capsule().fill(KlangTheme.accent.opacity(0.16)))
+                    }
+
+                    Spacer()
+
+                    moreMenu
+                }
+                .padding(.horizontal, 20)
+                .padding(.top, 4)
+
+                Spacer(minLength: 10)
+
+                // Centered Album Artwork with Horizontal Swipe Next/Prev
+                if let track = player.currentTrack {
+                    ArtworkImage(url: track.highResArtworkURL, size: max(220, artSize), cornerRadius: 20)
+                        .shadow(color: .black.opacity(0.52), radius: 26, y: 12)
+                        .scaleEffect(player.isPlaying ? 1.0 : 0.94)
+                        .offset(x: artworkDragOffset)
+                        .animation(.spring(response: 0.38, dampingFraction: 0.78), value: player.isPlaying)
+                        .gesture(
+                            DragGesture(minimumDistance: 24)
+                                .onChanged { val in
+                                    artworkDragOffset = val.translation.width * 0.35
+                                }
+                                .onEnded { val in
+                                    withAnimation(.spring(response: 0.3, dampingFraction: 0.8)) {
+                                        artworkDragOffset = 0
+                                    }
+                                    if val.translation.width < -65 {
+                                        player.nextTrack(userInitiated: true)
+                                    } else if val.translation.width > 65 {
+                                        player.previousTrack()
+                                    }
+                                }
+                        )
+                }
+
+                Spacer(minLength: 14)
+
+                if let err = player.errorMessage {
+                    Text(err)
+                        .font(.system(size: 12, weight: .semibold))
+                        .foregroundStyle(Color(red: 1.0, green: 0.55, blue: 0.60))
+                        .multilineTextAlignment(.center)
+                        .lineLimit(2)
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 6)
+                        .background(RoundedRectangle(cornerRadius: 10).fill(Color.red.opacity(0.18)))
+                        .padding(.horizontal, 24)
+                        .padding(.bottom, 8)
+                }
+
+                // Title + Artist + Heart
+                if let track = player.currentTrack {
+                    HStack(alignment: .center, spacing: 12) {
+                        VStack(alignment: .leading, spacing: 3) {
+                            Text(track.title)
+                                .font(.system(size: 21, weight: .heavy))
+                                .foregroundStyle(.white)
+                                .lineLimit(1)
+                            Text(track.artist)
+                                .font(.system(size: 15, weight: .medium))
+                                .foregroundStyle(KlangTheme.textSecondary)
+                                .lineLimit(1)
+                        }
+                        Spacer(minLength: 8)
+                        Button {
+                            library.toggleLike(track)
+                        } label: {
+                            let liked = library.isLiked(track)
+                            Image(systemName: liked ? "heart.fill" : "heart")
+                                .font(.system(size: 22, weight: .semibold))
+                                .foregroundStyle(liked ? KlangTheme.accent : KlangTheme.textSecondary)
+                                .frame(width: 40, height: 40)
+                        }
+                        .buttonStyle(.plain)
+                    }
+                    .padding(.horizontal, 26)
+                }
+
+                // Scrubber Timeline
+                VStack(spacing: 4) {
+                    Slider(
+                        value: Binding(
+                            get: { isScrubbing ? scrubTime : player.currentTime },
+                            set: { newVal in
+                                scrubTime = newVal
+                                isScrubbing = true
+                            }
+                        ),
+                        in: 0...max(player.duration, 1),
+                        onEditingChanged: { editing in
+                            if !editing {
+                                player.seek(to: scrubTime)
+                                isScrubbing = false
+                            }
+                        }
+                    )
+                    .tint(.white)
+
+                    HStack {
+                        Text(KlangTheme.formatTime(isScrubbing ? scrubTime : player.currentTime))
+                        Spacer()
+                        Text(KlangTheme.formatTime(player.duration))
+                    }
+                    .font(.system(size: 11, weight: .semibold))
+                    .foregroundStyle(KlangTheme.textMuted)
+                    .monospacedDigit()
+                }
+                .padding(.horizontal, 26)
+                .padding(.top, 12)
+
+                // Transport Controls
+                HStack {
+                    Button { player.isShuffled.toggle() } label: {
+                        Image(systemName: "shuffle")
+                            .font(.system(size: 18, weight: .semibold))
+                            .foregroundStyle(player.isShuffled ? KlangTheme.accent : KlangTheme.textSecondary)
+                            .frame(width: 36, height: 36)
+                    }
+                    .buttonStyle(.plain)
+
+                    Spacer()
+
+                    Button { player.previousTrack() } label: {
+                        Image(systemName: "backward.fill")
+                            .font(.system(size: 28, weight: .bold))
+                            .foregroundStyle(.white)
+                            .frame(width: 46, height: 46)
+                    }
+                    .buttonStyle(.plain)
+
+                    Spacer()
+
+                    Button { player.togglePlayPause() } label: {
+                        ZStack {
+                            Circle()
+                                .fill(.white)
+                                .frame(width: 68, height: 68)
+                            if player.isLoading {
+                                ProgressView().tint(.black)
+                            } else {
+                                Image(systemName: player.isPlaying ? "pause.fill" : "play.fill")
+                                    .font(.system(size: 27, weight: .black))
+                                    .foregroundStyle(.black)
+                                    .offset(x: player.isPlaying ? 0 : 2)
+                            }
+                        }
+                    }
+                    .buttonStyle(.plain)
+
+                    Spacer()
+
+                    Button { player.nextTrack(userInitiated: true) } label: {
+                        Image(systemName: "forward.fill")
+                            .font(.system(size: 28, weight: .bold))
+                            .foregroundStyle(.white)
+                            .frame(width: 46, height: 46)
+                    }
+                    .buttonStyle(.plain)
+
+                    Spacer()
+
+                    Button { player.repeatMode = player.repeatMode.next } label: {
+                        Image(systemName: player.repeatMode.systemImage)
+                            .font(.system(size: 18, weight: .semibold))
+                            .foregroundStyle(player.repeatMode == .off ? KlangTheme.textSecondary : KlangTheme.accent)
+                            .frame(width: 36, height: 36)
                     }
                     .buttonStyle(.plain)
                 }
                 .padding(.horizontal, 26)
+                .padding(.top, 14)
+                .padding(.bottom, 10)
             }
-
-            // Sleek Scrubber
-            VStack(spacing: 4) {
-                Slider(
-                    value: Binding(
-                        get: { isScrubbing ? scrubTime : player.currentTime },
-                        set: { newVal in
-                            scrubTime = newVal
-                            isScrubbing = true
-                        }
-                    ),
-                    in: 0...max(player.duration, 1),
-                    onEditingChanged: { editing in
-                        if !editing {
-                            player.seek(to: scrubTime)
-                            isScrubbing = false
-                        }
-                    }
-                )
-                .tint(.white)
-
-                HStack {
-                    Text(KlangTheme.formatTime(isScrubbing ? scrubTime : player.currentTime))
-                    Spacer()
-                    Text(KlangTheme.formatTime(player.duration))
-                }
-                .font(.system(size: 11, weight: .semibold))
-                .foregroundStyle(KlangTheme.textMuted)
-                .monospacedDigit()
-            }
-            .padding(.horizontal, 26)
-
-            // Spacious Transport Controls
-            HStack(spacing: 30) {
-                Button { player.isShuffled.toggle() } label: {
-                    Image(systemName: "shuffle")
-                        .font(.system(size: 18, weight: .semibold))
-                        .foregroundStyle(player.isShuffled ? KlangTheme.accent : KlangTheme.textSecondary)
-                }
-                .buttonStyle(.plain)
-
-                Button { player.previousTrack() } label: {
-                    Image(systemName: "backward.fill")
-                        .font(.system(size: 27, weight: .bold))
-                        .foregroundStyle(.white)
-                }
-                .buttonStyle(.plain)
-
-                Button { player.togglePlayPause() } label: {
-                    ZStack {
-                        Circle()
-                            .fill(.white)
-                            .frame(width: 68, height: 68)
-                        if player.isLoading {
-                            ProgressView().tint(.black)
-                        } else {
-                            Image(systemName: player.isPlaying ? "pause.fill" : "play.fill")
-                                .font(.system(size: 27, weight: .black))
-                                .foregroundStyle(.black)
-                                .offset(x: player.isPlaying ? 0 : 2)
-                        }
-                    }
-                }
-                .buttonStyle(.plain)
-
-                Button { player.nextTrack(userInitiated: true) } label: {
-                    Image(systemName: "forward.fill")
-                        .font(.system(size: 27, weight: .bold))
-                        .foregroundStyle(.white)
-                }
-                .buttonStyle(.plain)
-
-                Button { player.repeatMode = player.repeatMode.next } label: {
-                    Image(systemName: player.repeatMode.systemImage)
-                        .font(.system(size: 18, weight: .semibold))
-                        .foregroundStyle(player.repeatMode == .off ? KlangTheme.textSecondary : KlangTheme.accent)
-                }
-                .buttonStyle(.plain)
-            }
-            .padding(.vertical, 6)
+            .frame(width: geo.size.width, height: geo.size.height)
         }
     }
 
-    // MARK: - Mode 1: Fullscreen Synced Lyrics (Mockup Right)
+    // MARK: - Mode 1: Fullscreen Synced Lyrics
 
     private var lyricsModeLayout: some View {
         VStack(spacing: 0) {
-            // Compact Mini Track Header
             if let track = player.currentTrack {
                 HStack(spacing: 10) {
                     ArtworkImage(url: track.highResArtworkURL, size: 40, cornerRadius: 8)
@@ -305,11 +343,10 @@ struct NowPlayingView: View {
                     moreMenu
                 }
                 .padding(.horizontal, 20)
-                .padding(.top, 18)
+                .padding(.top, 12)
                 .padding(.bottom, 8)
             }
 
-            // Fullscreen Lyrics Stage
             Group {
                 if player.isLoadingLyrics {
                     Spacer()
@@ -321,7 +358,7 @@ struct NowPlayingView: View {
                     ScrollViewReader { proxy in
                         ScrollView(showsIndicators: false) {
                             LazyVStack(alignment: .leading, spacing: 22) {
-                                Spacer(minLength: 42)
+                                Spacer(minLength: 36)
                                 ForEach(Array(lyr.syncedLines.enumerated()), id: \.element.id) { idx, line in
                                     let isCurrent = idx == activeIdx
                                     Button {
@@ -329,9 +366,9 @@ struct NowPlayingView: View {
                                     } label: {
                                         VStack(alignment: .leading, spacing: 5) {
                                             Text(line.text)
-                                                .font(.system(size: isCurrent ? 26 : 20, weight: isCurrent ? .heavy : .bold))
+                                                .font(.system(size: isCurrent ? 25 : 19, weight: isCurrent ? .heavy : .bold))
                                                 .foregroundStyle(isCurrent ? .white : Color.white.opacity(0.32))
-                                                .shadow(color: isCurrent ? .white.opacity(0.22) : .clear, radius: 8)
+                                                .shadow(color: isCurrent ? .white.opacity(0.2) : .clear, radius: 8)
                                             if player.showLyricsTranslation,
                                                idx < player.translatedLines.count,
                                                !player.translatedLines[idx].isEmpty {
@@ -346,9 +383,9 @@ struct NowPlayingView: View {
                                     .buttonStyle(.plain)
                                     .id(idx)
                                 }
-                                Spacer(minLength: 100)
+                                Spacer(minLength: 90)
                             }
-                            .padding(.horizontal, 26)
+                            .padding(.horizontal, 24)
                         }
                         .onChange(of: activeIdx) { newIdx in
                             if let newIdx {
@@ -365,7 +402,7 @@ struct NowPlayingView: View {
                             .foregroundStyle(.white.opacity(0.86))
                             .lineSpacing(10)
                             .frame(maxWidth: .infinity, alignment: .leading)
-                            .padding(26)
+                            .padding(24)
                     }
                 } else {
                     Spacer()
@@ -377,7 +414,6 @@ struct NowPlayingView: View {
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
 
-            // Bottom Lyrics Bar: [한글 번역] (only if foreign) + Compact Pause Circle
             HStack {
                 if let lyr = player.lyrics, lyr.needsKoreanTranslation {
                     Button {
@@ -418,7 +454,7 @@ struct NowPlayingView: View {
                 }
                 .buttonStyle(.plain)
             }
-            .padding(.horizontal, 26)
+            .padding(.horizontal, 24)
             .padding(.vertical, 8)
         }
     }
@@ -442,7 +478,7 @@ struct NowPlayingView: View {
                     moreMenu
                 }
                 .padding(.horizontal, 20)
-                .padding(.top, 18)
+                .padding(.top, 12)
                 .padding(.bottom, 10)
             }
 

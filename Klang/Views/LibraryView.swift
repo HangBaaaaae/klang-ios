@@ -115,7 +115,7 @@ struct LibraryView: View {
                         }
                     }
 
-                    Spacer(minLength: 96)
+                    Spacer(minLength: 16)
                 }
             }
             .background(KlangTheme.canvas.ignoresSafeArea())
@@ -283,7 +283,7 @@ private struct SimpleTrackCollectionView: View {
                         }
                     }
                 }
-                Spacer(minLength: 96)
+                Spacer(minLength: 16)
             }
         }
         .background(KlangTheme.canvas.ignoresSafeArea())

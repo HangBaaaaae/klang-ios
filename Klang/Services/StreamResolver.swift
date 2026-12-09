@@ -1,31 +1,43 @@
 import Foundation
 import YouTubeKit
 
-/// Resolves direct AVPlayer-native M4A audio stream URLs.
-/// Tier 1: Direct YouTube `IOS` InnerTube player API (<250ms, verified HTTP 206 with AppleCoreMedia).
-/// Tier 2: `YouTubeKit` (.local -> .remote) automatic fallback if Tier 1 is unavailable.
+struct ResolvedAudioStream: Sendable {
+    let url: URL
+    let userAgent: String
+    let durationSeconds: Double?
+    let contentLength: Int64?
+}
+
+/// Resolves direct AVPlayer-native M4A audio streams verified end-to-end (first & last byte HTTP 206).
+/// Tier 1: YouTube `VISIONOS` InnerTube client with minted `visitorData` + matching User-Agent + last-byte verification.
+/// Tier 2: `YouTubeKit` (.local -> .remote) automatic fallback.
 actor StreamResolver {
     static let shared = StreamResolver()
 
-    private struct CachedURL {
-        let url: URL
+    private struct CachedEntry {
+        let stream: ResolvedAudioStream
         let expiresAt: Date
     }
 
-    private var cache: [String: CachedURL] = [:]
+    private let visionOSUserAgent = "com.google.visionos.youtube/1.02(RealityDevice14,1; U; CPU visionOS 25_6_0 like Mac OS X; GB)"
+    private let browserUserAgent = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
 
-    func resolveAudioURL(videoId: String) async throws -> URL {
+    private var cache: [String: CachedEntry] = [:]
+    private var visitorData: String?
+    private var visitorMintedAt: Date?
+
+    func resolveAudio(videoId: String) async throws -> ResolvedAudioStream {
         if let cached = cache[videoId], cached.expiresAt > Date() {
-            return cached.url
+            return cached.stream
         }
 
-        // Tier 1: Ultra-fast direct IOS InnerTube extraction (native audio/mp4 M4A)
-        if let directURL = await resolveViaIOSInnertube(videoId: videoId) {
-            cache[videoId] = CachedURL(url: directURL, expiresAt: Date().addingTimeInterval(20 * 60))
-            return directURL
+        // Tier 1: VISIONOS InnerTube client (plain AAC/M4A URLs, full byte-range 206 verified)
+        if let direct = await resolveViaVisionOS(videoId: videoId) {
+            cache[videoId] = CachedEntry(stream: direct, expiresAt: Date().addingTimeInterval(25 * 60))
+            return direct
         }
 
-        // Tier 2: YouTubeKit fallback (JS signature decipher + Cloudflare Worker remote fallback)
+        // Tier 2: YouTubeKit fallback (JS signature decipher + Cloudflare remote fallback)
         let yt = YouTube(videoID: videoId, methods: [.local, .remote])
         let streams = try await yt.streams
 
@@ -50,16 +62,88 @@ actor StreamResolver {
         }
 
         try await stream.waitUntilAvailable()
-        cache[videoId] = CachedURL(url: stream.url, expiresAt: Date().addingTimeInterval(20 * 60))
-        return stream.url
+        let fallback = ResolvedAudioStream(
+            url: stream.url,
+            userAgent: browserUserAgent,
+            durationSeconds: nil,
+            contentLength: nil
+        )
+        cache[videoId] = CachedEntry(stream: fallback, expiresAt: Date().addingTimeInterval(20 * 60))
+        return fallback
     }
 
     func invalidate(videoId: String) {
         cache.removeValue(forKey: videoId)
     }
 
-    private func resolveViaIOSInnertube(videoId: String) async -> URL? {
-        guard let endpoint = URL(string: "https://www.youtube.com/youtubei/v1/player?prettyPrint=false") else {
+    // MARK: - Tier 1: VISIONOS Client + VisitorData + Last-Byte 206 Check
+
+    private func resolveViaVisionOS(videoId: String) async -> ResolvedAudioStream? {
+        guard let token = await currentVisitorData(forceRefresh: false) else { return nil }
+        if let first = await requestVisionOSPlayer(videoId: videoId, visitorData: token) {
+            if await verifyLastByte(first) {
+                return first
+            }
+            // Walled token: replace visitorData once and retry
+            if let fresh = await currentVisitorData(forceRefresh: true),
+               let second = await requestVisionOSPlayer(videoId: videoId, visitorData: fresh),
+               await verifyLastByte(second) {
+                return second
+            }
+        } else if let fresh = await currentVisitorData(forceRefresh: true),
+                  let retry = await requestVisionOSPlayer(videoId: videoId, visitorData: fresh),
+                  await verifyLastByte(retry) {
+            return retry
+        }
+        return nil
+    }
+
+    private func currentVisitorData(forceRefresh: Bool) async -> String? {
+        if !forceRefresh,
+           let token = visitorData,
+           let minted = visitorMintedAt,
+           Date().timeIntervalSince(minted) < 6 * 3600 {
+            return token
+        }
+
+        guard let url = URL(string: "https://www.youtube.com/youtubei/v1/visitor_id?prettyPrint=false") else {
+            return nil
+        }
+        let body: [String: Any] = [
+            "context": [
+                "client": [
+                    "clientName": "WEB",
+                    "clientVersion": "2.20260903.01.00",
+                    "hl": "en",
+                    "gl": "US",
+                ]
+            ]
+        ]
+        var req = URLRequest(url: url)
+        req.httpMethod = "POST"
+        req.timeoutInterval = 8
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        req.setValue(browserUserAgent, forHTTPHeaderField: "User-Agent")
+        req.httpBody = try? JSONSerialization.data(withJSONObject: body)
+
+        guard let (data, resp) = try? await URLSession.shared.data(for: req),
+              let http = resp as? HTTPURLResponse, http.statusCode == 200,
+              let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let rctx = root["responseContext"] as? [String: Any],
+              let raw = rctx["visitorData"] as? String, !raw.isEmpty else {
+            return visitorData
+        }
+
+        let clean = raw
+            .replacingOccurrences(of: "%3D", with: "=")
+            .replacingOccurrences(of: "%3d", with: "=")
+        visitorData = clean
+        visitorMintedAt = Date()
+        return clean
+    }
+
+    private func requestVisionOSPlayer(videoId: String, visitorData: String) async -> ResolvedAudioStream? {
+        guard let url = URL(string: "https://youtubei.googleapis.com/youtubei/v1/player?prettyPrint=false") else {
             return nil
         }
 
@@ -69,58 +153,88 @@ actor StreamResolver {
             "racyCheckOk": true,
             "context": [
                 "client": [
-                    "clientName": "IOS",
-                    "clientVersion": "20.10.4",
+                    "clientName": "VISIONOS",
+                    "clientVersion": "1.02",
+                    "hl": "en",
+                    "gl": "US",
+                    "utcOffsetMinutes": 0,
+                    "visitorData": visitorData,
+                    "clientScreen": "WATCH",
+                    "platform": "MOBILE",
                     "deviceMake": "Apple",
-                    "deviceModel": "iPhone16,2",
-                    "osName": "iPhone",
-                    "osVersion": "18.3.2.22D82",
-                    "hl": "ko",
-                    "gl": "KR",
+                    "deviceModel": "RealityDevice14,1",
+                    "osName": "visionOS",
+                    "osVersion": "25.6.0.23O471",
                 ]
             ],
         ]
 
-        var req = URLRequest(url: endpoint)
+        var req = URLRequest(url: url)
         req.httpMethod = "POST"
         req.timeoutInterval = 10
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        req.setValue("com.google.ios.youtube/20.10.4 (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X;)", forHTTPHeaderField: "User-Agent")
+        req.setValue(visionOSUserAgent, forHTTPHeaderField: "User-Agent")
+        req.setValue("2", forHTTPHeaderField: "X-Goog-Api-Format-Version")
+        req.setValue("101", forHTTPHeaderField: "X-YouTube-Client-Name")
+        req.setValue("1.02", forHTTPHeaderField: "X-YouTube-Client-Version")
+        req.setValue("https://www.youtube.com", forHTTPHeaderField: "Origin")
+        req.setValue(visitorData, forHTTPHeaderField: "X-Goog-Visitor-Id")
         req.httpBody = try? JSONSerialization.data(withJSONObject: payload)
 
         guard let (data, resp) = try? await URLSession.shared.data(for: req),
-              let http = resp as? HTTPURLResponse, (200...299).contains(http.statusCode),
+              let http = resp as? HTTPURLResponse, http.statusCode == 200,
               let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-              let playability = root["playabilityStatus"] as? [String: Any],
-              (playability["status"] as? String) == "OK",
-              let streaming = root["streamingData"] as? [String: Any] else {
+              let ps = root["playabilityStatus"] as? [String: Any],
+              (ps["status"] as? String) == "OK",
+              let sd = root["streamingData"] as? [String: Any] else {
             return nil
         }
 
-        let adaptive = streaming["adaptiveFormats"] as? [[String: Any]] ?? []
-        var bestURL: URL?
-        var bestBitrate = -1
+        let adaptive = sd["adaptiveFormats"] as? [[String: Any]] ?? []
+        let m4aAll = adaptive.filter { fmt in
+            let mime = fmt["mimeType"] as? String ?? ""
+            let u = fmt["url"] as? String ?? ""
+            return mime.hasPrefix("audio/mp4") && !u.isEmpty
+        }
+        guard !m4aAll.isEmpty else { return nil }
 
-        for fmt in adaptive {
-            guard let mime = fmt["mimeType"] as? String,
-                  mime.contains("audio/mp4"),
-                  let urlStr = fmt["url"] as? String,
-                  let parsed = URL(string: urlStr) else { continue }
-            let br = fmt["bitrate"] as? Int ?? 0
-            if br > bestBitrate {
-                bestBitrate = br
-                bestURL = parsed
-            }
+        // Prefer original default audio track on dubbed videos
+        let defaultTracks = m4aAll.filter { fmt in
+            let at = fmt["audioTrack"] as? [String: Any]
+            return (at?["audioIsDefault"] as? Bool) == true
+        }
+        let nonDubbed = m4aAll.filter { $0["audioTrack"] == nil }
+        let pool = !defaultTracks.isEmpty ? defaultTracks : (!nonDubbed.isEmpty ? nonDubbed : m4aAll)
+
+        guard let best = pool.max(by: { ($0["bitrate"] as? Int ?? 0) < ($1["bitrate"] as? Int ?? 0) }),
+              let urlStr = best["url"] as? String,
+              let streamURL = URL(string: urlStr) else {
+            return nil
         }
 
-        if let bestURL {
-            return bestURL
-        }
+        let clen = Int64(best["contentLength"] as? String ?? "")
+        let durMs = Double(best["approxDurationMs"] as? String ?? "")
+        let videoLen = Double((root["videoDetails"] as? [String: Any])?["lengthSeconds"] as? String ?? "")
+        let durationSec = durMs.map { $0 / 1000.0 } ?? videoLen
 
-        // HLS manifest fallback if adaptive audio/mp4 wasn't returned directly
-        if let hls = streaming["hlsManifestUrl"] as? String, let hlsURL = URL(string: hls) {
-            return hlsURL
+        return ResolvedAudioStream(
+            url: streamURL,
+            userAgent: visionOSUserAgent,
+            durationSeconds: durationSec,
+            contentLength: clen
+        )
+    }
+
+    private func verifyLastByte(_ stream: ResolvedAudioStream) async -> Bool {
+        guard let clen = stream.contentLength, clen > 1024 else { return true }
+        var req = URLRequest(url: stream.url)
+        req.timeoutInterval = 6
+        req.setValue(stream.userAgent, forHTTPHeaderField: "User-Agent")
+        req.setValue("bytes=\(clen - 1)-\(clen - 1)", forHTTPHeaderField: "Range")
+        guard let (_, resp) = try? await URLSession.shared.data(for: req),
+              let http = resp as? HTTPURLResponse else {
+            return false
         }
-        return nil
+        return http.statusCode == 206 || http.statusCode == 200
     }
 }

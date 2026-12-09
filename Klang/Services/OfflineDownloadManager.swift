@@ -46,8 +46,10 @@ final class OfflineDownloadManager: ObservableObject {
                 activeDownloads.remove(track.videoId)
             }
             do {
-                let remoteURL = try await StreamResolver.shared.resolveAudioURL(videoId: track.videoId)
-                let (tempURL, resp) = try await URLSession.shared.download(from: remoteURL)
+                let resolved = try await StreamResolver.shared.resolveAudio(videoId: track.videoId)
+                var req = URLRequest(url: resolved.url)
+                req.setValue(resolved.userAgent, forHTTPHeaderField: "User-Agent")
+                let (tempURL, resp) = try await URLSession.shared.download(for: req)
                 if let http = resp as? HTTPURLResponse, !(200...299).contains(http.statusCode) {
                     return
                 }

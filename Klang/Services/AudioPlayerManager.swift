@@ -43,7 +43,7 @@ final class AudioPlayerManager: ObservableObject {
     private var translateTask: Task<Void, Never>?
     private var sleepTimer: Timer?
     private var artworkImage: UIImage?
-    private var activeURL: URL?
+    private var activeStream: ResolvedAudioStream?
     private var tapFallbackUsed: Bool = false
 
     private let lyricsOffsetKeyPrefix = "klang_lyr_offset_"
@@ -303,37 +303,53 @@ final class AudioPlayerManager: ObservableObject {
         let bridge = dsp.bridge
         let rate = playbackRate
         tapFallbackUsed = false
-        activeURL = nil
+        activeStream = nil
         itemStatusCancellable?.cancel()
 
         playTask = Task { [weak self] in
             guard let self else { return }
             do {
-                let url: URL
+                let resolved: ResolvedAudioStream
                 if let local = OfflineDownloadManager.shared.localFileURL(for: track.videoId) {
-                    url = local
+                    resolved = ResolvedAudioStream(
+                        url: local,
+                        userAgent: "",
+                        durationSeconds: track.durationSeconds > 0 ? Double(track.durationSeconds) : nil,
+                        contentLength: nil
+                    )
                     self.isPlayingOffline = true
                 } else {
-                    url = try await StreamResolver.shared.resolveAudioURL(videoId: track.videoId)
+                    resolved = try await StreamResolver.shared.resolveAudio(videoId: track.videoId)
                     self.isPlayingOffline = false
                 }
                 guard !Task.isCancelled else { return }
-                self.activeURL = url
-                await self.startItem(url: url, rate: rate, attachTap: true, bridge: bridge, videoId: track.videoId)
+                self.activeStream = resolved
+                if let realDur = resolved.durationSeconds, realDur > 1 {
+                    self.duration = realDur
+                }
+                await self.startItem(stream: resolved, rate: rate, attachTap: true, bridge: bridge, videoId: track.videoId)
                 self.prefetchNextTrack()
             } catch {
                 guard !Task.isCancelled else { return }
                 self.isLoading = false
                 self.isPlaying = false
-                self.errorMessage = "스트림을 불러오지 못했습니다. 다시 시도해 주세요."
+                self.errorMessage = "스트림 추출 실패 (\(error.localizedDescription))"
                 await StreamResolver.shared.invalidate(videoId: track.videoId)
             }
         }
     }
 
-    private func startItem(url: URL, rate: Float, attachTap: Bool, bridge: OndaDSPBridge, videoId: String) async {
-        let asset = AVURLAsset(url: url)
+    private func startItem(stream: ResolvedAudioStream, rate: Float, attachTap: Bool, bridge: OndaDSPBridge, videoId: String) async {
+        let options: [String: Any]? = stream.userAgent.isEmpty
+            ? nil
+            : [AVURLAssetHTTPUserAgentKey: stream.userAgent]
+        let asset = AVURLAsset(url: stream.url, options: options)
         let item = AVPlayerItem(asset: asset)
+
+        // Prevent AVFoundation from misreporting YouTube fragmented M4A duration as 2x real length
+        if let realDur = stream.durationSeconds, realDur > 1 {
+            item.forwardPlaybackEndTime = CMTime(seconds: realDur, preferredTimescale: 600)
+        }
         if abs(rate - 1.0) > 0.01 {
             item.audioTimePitchAlgorithm = .timeDomain
         }
@@ -355,16 +371,16 @@ final class AudioPlayerManager: ObservableObject {
                     self.errorMessage = nil
                     self.updateNowPlayingInfo()
                 } else if status == .failed {
-                    // If CoreAudio MTAudioProcessingTap rejected a remote stream, immediately fall back to direct AVPlayer playback
-                    if attachTap && !self.tapFallbackUsed, let u = self.activeURL {
+                    if attachTap && !self.tapFallbackUsed, let st = self.activeStream {
                         self.tapFallbackUsed = true
                         Task { @MainActor in
-                            await self.startItem(url: u, rate: self.playbackRate, attachTap: false, bridge: bridge, videoId: videoId)
+                            await self.startItem(stream: st, rate: self.playbackRate, attachTap: false, bridge: bridge, videoId: videoId)
                         }
                     } else {
                         self.isLoading = false
                         self.isPlaying = false
-                        self.errorMessage = "재생에 실패했습니다. 다음 곡으로 넘기거나 다시 눌러주세요."
+                        let detail = item.error?.localizedDescription ?? "알 수 없는 오류"
+                        self.errorMessage = "재생 오류: \(detail)"
                     }
                 }
             }
@@ -382,7 +398,7 @@ final class AudioPlayerManager: ObservableObject {
         let nextVid = queue[nextIdx].videoId
         if OfflineDownloadManager.shared.localFileURL(for: nextVid) != nil { return }
         Task.detached(priority: .utility) {
-            _ = try? await StreamResolver.shared.resolveAudioURL(videoId: nextVid)
+            _ = try? await StreamResolver.shared.resolveAudio(videoId: nextVid)
         }
     }
 
@@ -498,7 +514,9 @@ final class AudioPlayerManager: ObservableObject {
                 if sec.isFinite && sec >= 0 {
                     self.currentTime = sec
                 }
-                if let itemDur = self.player.currentItem?.duration.seconds, itemDur.isFinite && itemDur > 0 {
+                if let realDur = self.activeStream?.durationSeconds, realDur > 1 {
+                    self.duration = realDur
+                } else if let itemDur = self.player.currentItem?.duration.seconds, itemDur.isFinite && itemDur > 0 {
                     self.duration = itemDur
                 }
             }

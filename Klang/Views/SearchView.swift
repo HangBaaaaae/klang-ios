@@ -178,7 +178,7 @@ struct SearchView: View {
                             .padding(.top, 80)
                         }
 
-                        Spacer(minLength: 96)
+                        Spacer(minLength: 16)
                     }
                 }
             }
