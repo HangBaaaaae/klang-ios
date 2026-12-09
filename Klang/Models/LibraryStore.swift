@@ -42,16 +42,27 @@ final class LibraryStore: ObservableObject {
         isSyncingAccount = true
         defer { isSyncingAccount = false }
 
-        async let likedTask = try? InnertubeService.shared.fetchAccountLikedSongs()
-        async let playlistsTask = try? InnertubeService.shared.fetchAccountPlaylists()
+        var expired = false
+        do {
+            let liked = try await InnertubeService.shared.fetchAccountLikedSongs()
+            if !liked.isEmpty {
+                accountLikedTracks = liked
+                save(liked, to: accountLikedURL)
+            }
+        } catch InnertubeAuthError.sessionExpired {
+            expired = true
+        } catch {}
 
-        if let liked = await likedTask, !liked.isEmpty {
-            accountLikedTracks = liked
-            save(liked, to: accountLikedURL)
-        }
-        if let pls = await playlistsTask {
+        do {
+            let pls = try await InnertubeService.shared.fetchAccountPlaylists()
             accountPlaylists = pls
             save(pls, to: accountPlaylistsURL)
+        } catch InnertubeAuthError.sessionExpired {
+            expired = true
+        } catch {}
+
+        if expired {
+            ToastManager.shared.show("YouTube Music 로그인 만료 · 설정에서 다시 로그인해 주세요", icon: "exclamationmark.triangle.fill", duration: 3.5)
         }
     }
 
@@ -68,12 +79,25 @@ final class LibraryStore: ObservableObject {
     }
 
     func toggleLike(_ track: Track) {
+        let willLike: Bool
         if let idx = likedTracks.firstIndex(where: { $0.videoId == track.videoId }) {
             likedTracks.remove(at: idx)
+            accountLikedTracks.removeAll { $0.videoId == track.videoId }
+            willLike = false
+        } else if let aidx = accountLikedTracks.firstIndex(where: { $0.videoId == track.videoId }) {
+            accountLikedTracks.remove(at: aidx)
+            willLike = false
         } else {
             likedTracks.insert(track, at: 0)
+            willLike = true
         }
         save(likedTracks, to: likedURL)
+        if KeychainAuthStore.shared.isSignedIn {
+            save(accountLikedTracks, to: accountLikedURL)
+            Task.detached(priority: .utility) {
+                await InnertubeService.shared.syncLikeStatus(videoId: track.videoId, liked: willLike)
+            }
+        }
     }
 
     func recordPlay(_ track: Track) {
@@ -83,6 +107,17 @@ final class LibraryStore: ObservableObject {
             recentTracks = Array(recentTracks.prefix(80))
         }
         save(recentTracks, to: recentURL)
+    }
+
+    func clearRecentTracks() {
+        recentTracks.removeAll()
+        save(recentTracks, to: recentURL)
+    }
+
+    func moveTrack(inPlaylist playlistId: UUID, from source: IndexSet, to destination: Int) {
+        guard let idx = playlists.firstIndex(where: { $0.id == playlistId }) else { return }
+        playlists[idx].tracks.move(fromOffsets: source, toOffset: destination)
+        save(playlists, to: playlistsURL)
     }
 
     func createPlaylist(name: String, initialTrack: Track? = nil) {

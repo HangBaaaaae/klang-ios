@@ -46,10 +46,63 @@ struct Track: Identifiable, Codable, Hashable {
     }
 }
 
-struct LyricLine: Identifiable, Hashable {
-    let id = UUID()
+struct LyricWord: Identifiable, Codable, Hashable {
+    var id: String { "\(timeSeconds)_\(text)" }
+    let timeSeconds: Double
+    let durationSeconds: Double
+    let text: String
+
+    var endSeconds: Double { timeSeconds + max(0.05, durationSeconds) }
+
+    enum CodingKeys: String, CodingKey {
+        case timeSeconds, durationSeconds, text
+    }
+}
+
+struct LyricLine: Identifiable, Codable, Hashable {
+    var id: String { "\(timeSeconds)_\(text)" }
     let timeSeconds: Double
     let text: String
+    let words: [LyricWord]
+
+    init(timeSeconds: Double, text: String, words: [LyricWord] = []) {
+        self.timeSeconds = timeSeconds
+        self.text = text
+        self.words = words
+    }
+
+    var hasSyllableTimings: Bool { !words.isEmpty }
+
+    enum CodingKeys: String, CodingKey {
+        case timeSeconds, text, words
+    }
+}
+
+struct AlbumSummary: Identifiable, Hashable {
+    var id: String { browseId }
+    let browseId: String
+    let title: String
+    let year: String
+    let thumbnailURL: String
+
+    var artworkURL: URL? {
+        guard !thumbnailURL.isEmpty else { return nil }
+        return URL(string: thumbnailURL)
+    }
+}
+
+struct ArtistPageData: Hashable {
+    let name: String
+    let browseId: String?
+    let thumbnailURL: String
+    let subtitle: String
+    let topSongs: [Track]
+    let albums: [AlbumSummary]
+
+    var artworkURL: URL? {
+        guard !thumbnailURL.isEmpty else { return nil }
+        return URL(string: thumbnailURL)
+    }
 }
 
 enum RepeatMode: String, Codable, CaseIterable {

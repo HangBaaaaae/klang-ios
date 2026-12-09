@@ -49,14 +49,14 @@ struct LibraryView: View {
                     .padding(.horizontal, 20)
                     .padding(.top, 8)
 
-                    // Playlists Section (Unified YouTube Music + Local)
-                    VStack(alignment: .leading, spacing: 8) {
-                        Text("플레이리스트")
-                            .font(.system(size: 18, weight: .bold))
-                            .foregroundStyle(.white)
-                            .padding(.horizontal, 20)
-
+                    // Playlists Section (Cleanly Separated: My Local Playlists vs YouTube Music Synced)
+                    VStack(alignment: .leading, spacing: 14) {
                         if library.accountPlaylists.isEmpty && library.playlists.isEmpty {
+                            Text("플레이리스트")
+                                .font(.system(size: 18, weight: .bold))
+                                .foregroundStyle(.white)
+                                .padding(.horizontal, 20)
+
                             VStack(spacing: 10) {
                                 Image(systemName: "music.note.list")
                                     .font(.system(size: 30))
@@ -69,33 +69,58 @@ struct LibraryView: View {
                             .frame(maxWidth: .infinity)
                             .padding(.vertical, 52)
                         } else {
-                            LazyVStack(spacing: 0) {
-                                ForEach(library.accountPlaylists) { rpl in
-                                    NavigationLink(value: LibraryRoute.remotePlaylist(rpl)) {
-                                        playlistRow(
-                                            artworkURL: rpl.artworkURL,
-                                            title: rpl.title,
-                                            subtitle: rpl.subtitle
-                                        )
-                                    }
-                                    .buttonStyle(.plain)
-                                }
+                            if !library.playlists.isEmpty {
+                                VStack(alignment: .leading, spacing: 6) {
+                                    Text("내 플레이리스트")
+                                        .font(.system(size: 17, weight: .bold))
+                                        .foregroundStyle(.white)
+                                        .padding(.horizontal, 20)
 
-                                ForEach(library.playlists) { pl in
-                                    NavigationLink(value: LibraryRoute.localPlaylist(pl.id)) {
-                                        playlistRow(
-                                            artworkURL: pl.tracks.first?.highResArtworkURL,
-                                            title: pl.name,
-                                            subtitle: "\(pl.tracks.count)곡"
-                                        )
+                                    LazyVStack(spacing: 0) {
+                                        ForEach(library.playlists) { pl in
+                                            NavigationLink(value: LibraryRoute.localPlaylist(pl.id)) {
+                                                localPlaylistRow(
+                                                    urls: pl.tracks.map(\.highResArtworkURL),
+                                                    title: pl.name,
+                                                    subtitle: "\(pl.tracks.count)곡"
+                                                )
+                                            }
+                                            .buttonStyle(.plain)
+                                            .contextMenu {
+                                                Button(role: .destructive) {
+                                                    library.deletePlaylist(id: pl.id)
+                                                    ToastManager.shared.show("'\(pl.name)'을(를) 삭제했습니다", icon: "trash")
+                                                } label: {
+                                                    Label("플레이리스트 삭제", systemImage: "trash")
+                                                }
+                                            }
+                                        }
                                     }
-                                    .buttonStyle(.plain)
-                                    .contextMenu {
-                                        Button(role: .destructive) {
-                                            library.deletePlaylist(id: pl.id)
-                                            ToastManager.shared.show("'\(pl.name)'을(를) 삭제했습니다", icon: "trash")
-                                        } label: {
-                                            Label("플레이리스트 삭제", systemImage: "trash")
+                                }
+                            }
+
+                            if !library.accountPlaylists.isEmpty {
+                                VStack(alignment: .leading, spacing: 6) {
+                                    HStack(spacing: 6) {
+                                        Text("YouTube Music 플레이리스트")
+                                            .font(.system(size: 17, weight: .bold))
+                                            .foregroundStyle(.white)
+                                        Text("\(library.accountPlaylists.count)")
+                                            .font(.system(size: 12, weight: .bold))
+                                            .foregroundStyle(KlangTheme.textMuted)
+                                    }
+                                    .padding(.horizontal, 20)
+
+                                    LazyVStack(spacing: 0) {
+                                        ForEach(library.accountPlaylists) { rpl in
+                                            NavigationLink(value: LibraryRoute.remotePlaylist(rpl)) {
+                                                playlistRow(
+                                                    artworkURL: rpl.artworkURL,
+                                                    title: rpl.title,
+                                                    subtitle: rpl.subtitle
+                                                )
+                                            }
+                                            .buttonStyle(.plain)
                                         }
                                     }
                                 }
@@ -215,6 +240,36 @@ struct LibraryView: View {
         )
     }
 
+    private func localPlaylistRow(urls: [URL?], title: String, subtitle: String) -> some View {
+        VStack(spacing: 0) {
+            HStack(spacing: 13) {
+                PlaylistCollageArtwork(urls: urls, size: 54, cornerRadius: 11)
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(title)
+                        .font(.system(size: 15, weight: .bold))
+                        .foregroundStyle(.white)
+                        .lineLimit(1)
+                    Text(subtitle)
+                        .font(.system(size: 12, weight: .medium))
+                        .foregroundStyle(KlangTheme.textSecondary)
+                        .lineLimit(1)
+                }
+                Spacer()
+                Image(systemName: "chevron.right")
+                    .font(.system(size: 12, weight: .semibold))
+                    .foregroundStyle(KlangTheme.textMuted)
+            }
+            .padding(.horizontal, 20)
+            .padding(.vertical, 10)
+
+            Rectangle()
+                .fill(Color.white.opacity(0.06))
+                .frame(height: 0.5)
+                .padding(.leading, 87)
+                .padding(.trailing, 20)
+        }
+    }
+
     private func playlistRow(artworkURL: URL?, title: String, subtitle: String) -> some View {
         VStack(spacing: 0) {
             HStack(spacing: 13) {
@@ -253,32 +308,92 @@ private struct LocalPlaylistDetailView: View {
 
     @State private var showRenameAlert: Bool = false
     @State private var renameText: String = ""
+    @State private var isEditingOrder: Bool = false
 
     private var playlist: UserPlaylist? {
         library.playlists.first { $0.id == playlistId }
     }
 
     var body: some View {
-        SimpleTrackCollectionView(
-            title: playlist?.name ?? "플레이리스트",
-            tracks: playlist?.tracks ?? [],
-            emptyMessage: "곡 우측 ⋯ 메뉴에서 이 플레이리스트에 곡을 담아보세요.",
-            coverURL: playlist?.tracks.first?.highResArtworkURL,
-            onRemoveTrack: { track in
-                library.removeTrack(videoId: track.videoId, fromPlaylist: playlistId)
-            },
-            player: player,
-            library: library
-        )
+        Group {
+            if isEditingOrder, let pl = playlist {
+                VStack(spacing: 0) {
+                    Text("스와이프로 삭제 · 우측 핸들을 드래그해 순서 변경")
+                        .font(.system(size: 12, weight: .medium))
+                        .foregroundStyle(KlangTheme.textSecondary)
+                        .padding(.vertical, 10)
+
+                    List {
+                        ForEach(pl.tracks) { track in
+                            HStack(spacing: 12) {
+                                ArtworkImage(url: track.highResArtworkURL, size: 44, cornerRadius: 8)
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text(track.title)
+                                        .font(.system(size: 14.5, weight: .semibold))
+                                        .foregroundStyle(.white)
+                                        .lineLimit(1)
+                                    Text(track.artist)
+                                        .font(.system(size: 12, weight: .medium))
+                                        .foregroundStyle(KlangTheme.textSecondary)
+                                        .lineLimit(1)
+                                }
+                                Spacer()
+                            }
+                            .listRowBackground(KlangTheme.canvas)
+                        }
+                        .onDelete { offsets in
+                            for idx in offsets.sorted(by: >) where idx < pl.tracks.count {
+                                library.removeTrack(videoId: pl.tracks[idx].videoId, fromPlaylist: playlistId)
+                            }
+                        }
+                        .onMove { source, dest in
+                            library.moveTrack(inPlaylist: playlistId, from: source, to: dest)
+                        }
+                    }
+                    .listStyle(.plain)
+                    .scrollContentBackground(.hidden)
+                    .environment(\.editMode, .constant(.active))
+                }
+                .background(KlangTheme.canvas.ignoresSafeArea())
+                .navigationTitle(pl.name)
+                .navigationBarTitleDisplayMode(.inline)
+            } else {
+                SimpleTrackCollectionView(
+                    title: playlist?.name ?? "플레이리스트",
+                    tracks: playlist?.tracks ?? [],
+                    emptyMessage: "곡 우측 ⋯ 메뉴에서 이 플레이리스트에 곡을 담아보세요.",
+                    coverURL: nil,
+                    onRemoveTrack: { track in
+                        library.removeTrack(videoId: track.videoId, fromPlaylist: playlistId)
+                    },
+                    player: player,
+                    library: library
+                )
+            }
+        }
         .toolbar {
             ToolbarItem(placement: .topBarTrailing) {
-                Button {
-                    renameText = playlist?.name ?? ""
-                    showRenameAlert = true
-                } label: {
-                    Text("이름 변경")
-                        .font(.system(size: 13, weight: .semibold))
-                        .foregroundStyle(KlangTheme.textSecondary)
+                HStack(spacing: 12) {
+                    if let pl = playlist, !pl.tracks.isEmpty {
+                        Button(isEditingOrder ? "완료" : "편집") {
+                            KlangHaptics.selection()
+                            withAnimation(.easeInOut(duration: 0.2)) {
+                                isEditingOrder.toggle()
+                            }
+                        }
+                        .font(.system(size: 13, weight: .bold))
+                        .foregroundStyle(isEditingOrder ? KlangTheme.accent : KlangTheme.textSecondary)
+                    }
+                    if !isEditingOrder {
+                        Button {
+                            renameText = playlist?.name ?? ""
+                            showRenameAlert = true
+                        } label: {
+                            Text("이름 변경")
+                                .font(.system(size: 13, weight: .semibold))
+                                .foregroundStyle(KlangTheme.textSecondary)
+                        }
+                    }
                 }
             }
         }
@@ -291,6 +406,13 @@ private struct LocalPlaylistDetailView: View {
             }
         }
     }
+}
+
+private enum PlaylistSortMode: String, CaseIterable, Identifiable {
+    case defaultOrder = "기본순"
+    case title = "제목순"
+    case artist = "아티스트순"
+    var id: String { rawValue }
 }
 
 private struct SimpleTrackCollectionView: View {
@@ -307,6 +429,23 @@ private struct SimpleTrackCollectionView: View {
     @ObservedObject private var offline = OfflineDownloadManager.shared
 
     @State private var actionTrack: Track?
+    @State private var filterText: String = ""
+    @State private var sortMode: PlaylistSortMode = .defaultOrder
+
+    private var displayedTracks: [Track] {
+        var list = tracks
+        let q = filterText.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if !q.isEmpty {
+            list = list.filter {
+                $0.title.lowercased().contains(q) || $0.artist.lowercased().contains(q)
+            }
+        }
+        switch sortMode {
+        case .defaultOrder: return list
+        case .title: return list.sorted { $0.title.localizedCompare($1.title) == .orderedAscending }
+        case .artist: return list.sorted { $0.artist.localizedCompare($1.artist) == .orderedAscending }
+        }
+    }
 
     private var effectiveCoverURL: URL? {
         coverURL ?? tracks.first?.highResArtworkURL
@@ -347,9 +486,12 @@ private struct SimpleTrackCollectionView: View {
                     .padding(.horizontal, 32)
                     .padding(.top, 100)
                 } else {
-                    // Rich Playlist Detail Hero Header
+                    // Rich Playlist Detail Hero Header (2x2 Collage for multi-track local playlists!)
                     VStack(spacing: 14) {
-                        if let artURL = effectiveCoverURL, heroIcon == nil {
+                        if heroIcon == nil && coverURL == nil && tracks.count >= 4 {
+                            PlaylistCollageArtwork(urls: tracks.map(\.highResArtworkURL), size: 176, cornerRadius: 18)
+                                .shadow(color: .black.opacity(0.55), radius: 22, y: 10)
+                        } else if let artURL = effectiveCoverURL, heroIcon == nil {
                             ArtworkImage(url: artURL, size: 176, cornerRadius: 18)
                                 .shadow(color: .black.opacity(0.55), radius: 22, y: 10)
                         } else if let heroIcon {
@@ -469,22 +611,84 @@ private struct SimpleTrackCollectionView: View {
                         }
                     }
 
-                    LazyVStack(spacing: 0) {
-                        ForEach(Array(tracks.enumerated()), id: \.element.videoId) { idx, track in
-                            TrackRow(
-                                track: track,
-                                isCurrent: player.currentTrack?.videoId == track.videoId,
-                                isPlaying: player.isPlaying,
-                                isLiked: library.isLiked(track),
-                                playlists: library.playlists,
-                                showDivider: idx < tracks.count - 1,
-                                onTap: { player.play(track: track, inList: tracks) },
-                                onPlayNext: { player.playNext(track) },
-                                onAddToQueue: { player.appendToQueue(track) },
-                                onToggleLike: { library.toggleLike(track) },
-                                onAddToPlaylist: { pid in library.addTrack(track, toPlaylist: pid) },
-                                onMore: { actionTrack = track }
+                    // In-Playlist Real-Time Search & Sort (for large 50-400 track playlists!)
+                    if tracks.count >= 6 {
+                        VStack(spacing: 10) {
+                            HStack(spacing: 8) {
+                                Image(systemName: "magnifyingglass")
+                                    .font(.system(size: 13, weight: .semibold))
+                                    .foregroundStyle(KlangTheme.textMuted)
+                                TextField("목록 내 곡 · 아티스트 검색", text: $filterText)
+                                    .font(.system(size: 14, weight: .medium))
+                                    .foregroundStyle(.white)
+                                    .autocorrectionDisabled()
+                                if !filterText.isEmpty {
+                                    Button { filterText = "" } label: {
+                                        Image(systemName: "xmark.circle.fill")
+                                            .font(.system(size: 14))
+                                            .foregroundStyle(KlangTheme.textMuted)
+                                    }
+                                    .buttonStyle(.plain)
+                                }
+                            }
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 9)
+                            .background(
+                                RoundedRectangle(cornerRadius: 11, style: .continuous)
+                                    .fill(KlangTheme.surface)
+                                    .overlay(RoundedRectangle(cornerRadius: 11, style: .continuous).stroke(KlangTheme.hairline, lineWidth: 0.7))
                             )
+
+                            HStack(spacing: 7) {
+                                ForEach(PlaylistSortMode.allCases) { mode in
+                                    let active = sortMode == mode
+                                    Button {
+                                        KlangHaptics.selection()
+                                        sortMode = mode
+                                    } label: {
+                                        Text(mode.rawValue)
+                                            .font(.system(size: 12, weight: .bold))
+                                            .foregroundStyle(active ? .white : KlangTheme.textSecondary)
+                                            .padding(.horizontal, 12)
+                                            .padding(.vertical, 6)
+                                            .background(
+                                                Capsule()
+                                                    .fill(active ? KlangTheme.accent : KlangTheme.surface)
+                                            )
+                                    }
+                                    .buttonStyle(.plain)
+                                }
+                                Spacer()
+                            }
+                        }
+                        .padding(.horizontal, 20)
+                        .padding(.bottom, 10)
+                    }
+
+                    let activeList = displayedTracks
+                    if activeList.isEmpty {
+                        Text("'\(filterText)'에 일치하는 곡이 없습니다.")
+                            .font(.system(size: 13.5, weight: .medium))
+                            .foregroundStyle(KlangTheme.textSecondary)
+                            .padding(.vertical, 40)
+                    } else {
+                        LazyVStack(spacing: 0) {
+                            ForEach(Array(activeList.enumerated()), id: \.element.videoId) { idx, track in
+                                TrackRow(
+                                    track: track,
+                                    isCurrent: player.currentTrack?.videoId == track.videoId,
+                                    isPlaying: player.isPlaying,
+                                    isLiked: library.isLiked(track),
+                                    playlists: library.playlists,
+                                    showDivider: idx < activeList.count - 1,
+                                    onTap: { player.play(track: track, inList: activeList) },
+                                    onPlayNext: { player.playNext(track) },
+                                    onAddToQueue: { player.appendToQueue(track) },
+                                    onToggleLike: { library.toggleLike(track) },
+                                    onAddToPlaylist: { pid in library.addTrack(track, toPlaylist: pid) },
+                                    onMore: { actionTrack = track }
+                                )
+                            }
                         }
                     }
                 }

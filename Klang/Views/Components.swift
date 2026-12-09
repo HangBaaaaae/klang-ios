@@ -30,13 +30,25 @@ struct ArtworkImage: View {
     var cornerRadius: CGFloat = 10
 
     @State private var loaded: UIImage?
+    @State private var loadedURL: URL?
 
     var body: some View {
+        let displayImage: UIImage? = {
+            guard let url else { return nil }
+            if let cached = ArtworkMemoryCache.shared.image(for: url) {
+                return cached
+            }
+            return (loadedURL == url) ? loaded : nil
+        }()
+
         Group {
-            if let img = loaded ?? url.flatMap({ ArtworkMemoryCache.shared.image(for: $0) }) {
+            if let img = displayImage {
+                let isLetterboxedYT = (url?.host?.contains("ytimg.com") == true)
                 Image(uiImage: img)
                     .resizable()
                     .scaledToFill()
+                    .scaleEffect(isLetterboxedYT ? 1.35 : 1.0)
+                    .transition(.opacity.animation(.easeOut(duration: 0.16)))
             } else {
                 ZStack {
                     KlangTheme.surfaceLight
@@ -53,17 +65,105 @@ struct ArtworkImage: View {
                 .stroke(Color.white.opacity(0.06), lineWidth: 0.5)
         )
         .task(id: url) {
-            guard let url else { loaded = nil; return }
-            if let cached = ArtworkMemoryCache.shared.image(for: url) {
-                loaded = cached
+            guard let url else {
+                loaded = nil
+                loadedURL = nil
                 return
             }
+            if let cached = ArtworkMemoryCache.shared.image(for: url) {
+                loaded = cached
+                loadedURL = url
+                return
+            }
+            loaded = nil
+            loadedURL = nil
             var req = URLRequest(url: url, cachePolicy: .returnCacheDataElseLoad, timeoutInterval: 10)
             req.setValue("Mozilla/5.0", forHTTPHeaderField: "User-Agent")
             if let (data, _) = try? await URLSession.shared.data(for: req),
+               !Task.isCancelled,
                let img = UIImage(data: data) {
                 ArtworkMemoryCache.shared.set(img, for: url)
                 loaded = img
+                loadedURL = url
+            }
+        }
+    }
+}
+
+/// 2x2 Mosaic Collage Cover for local playlists with 4+ tracks (Apple Music / Melon style!).
+struct PlaylistCollageArtwork: View {
+    let urls: [URL?]
+    let size: CGFloat
+    var cornerRadius: CGFloat = 12
+
+    private var distinctURLs: [URL] {
+        var seen = Set<URL>()
+        var out: [URL] = []
+        for u in urls.compactMap({ $0 }) where !seen.contains(u) {
+            seen.insert(u)
+            out.append(u)
+            if out.count == 4 { break }
+        }
+        return out
+    }
+
+    var body: some View {
+        let items = distinctURLs
+        if items.count >= 4 {
+            let half = size / 2.0
+            VStack(spacing: 0) {
+                HStack(spacing: 0) {
+                    ArtworkImage(url: items[0], size: half, cornerRadius: 0)
+                    ArtworkImage(url: items[1], size: half, cornerRadius: 0)
+                }
+                HStack(spacing: 0) {
+                    ArtworkImage(url: items[2], size: half, cornerRadius: 0)
+                    ArtworkImage(url: items[3], size: half, cornerRadius: 0)
+                }
+            }
+            .frame(width: size, height: size)
+            .clipShape(RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
+            .overlay(
+                RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+                    .stroke(Color.white.opacity(0.08), lineWidth: 0.6)
+            )
+        } else {
+            ArtworkImage(url: items.first, size: size, cornerRadius: cornerRadius)
+        }
+    }
+}
+
+/// Sleek pulsing dark-glass skeleton shimmer list (replaces empty loading spinners!).
+struct TrackRowSkeletonList: View {
+    var count: Int = 6
+    @State private var pulse: Bool = false
+
+    var body: some View {
+        VStack(spacing: 0) {
+            ForEach(0..<count, id: \.self) { idx in
+                HStack(spacing: 12) {
+                    RoundedRectangle(cornerRadius: 10, style: .continuous)
+                        .fill(KlangTheme.surfaceLight)
+                        .frame(width: 50, height: 50)
+
+                    VStack(alignment: .leading, spacing: 7) {
+                        RoundedRectangle(cornerRadius: 5, style: .continuous)
+                            .fill(KlangTheme.surfaceLight)
+                            .frame(width: idx % 2 == 0 ? 175 : 140, height: 13)
+                        RoundedRectangle(cornerRadius: 4, style: .continuous)
+                            .fill(KlangTheme.surface)
+                            .frame(width: idx % 2 == 0 ? 105 : 88, height: 10)
+                    }
+                    Spacer()
+                }
+                .padding(.vertical, 8)
+                .padding(.horizontal, 20)
+                .opacity(pulse ? 0.45 : 0.92)
+            }
+        }
+        .onAppear {
+            withAnimation(.easeInOut(duration: 0.85).repeatForever(autoreverses: true)) {
+                pulse = true
             }
         }
     }
@@ -229,6 +329,7 @@ struct TrackRow: View {
     var rank: Int? = nil
     var playlists: [UserPlaylist] = []
     var showDivider: Bool = true
+    var enableQuickSwipe: Bool = true
     let onTap: () -> Void
     let onPlayNext: () -> Void
     let onAddToQueue: () -> Void
@@ -237,12 +338,31 @@ struct TrackRow: View {
     var onMore: (() -> Void)? = nil
 
     @ObservedObject private var offline = OfflineDownloadManager.shared
+    @State private var swipeX: CGFloat = 0
+    @State private var didTriggerHaptic: Bool = false
 
     var body: some View {
         let downloaded = offline.isDownloaded(track.videoId)
         let downloading = offline.isDownloading(track.videoId)
 
-        VStack(spacing: 0) {
+        ZStack(alignment: .leading) {
+            // Subtle coral reveal pill when swiping right to queue next!
+            if swipeX > 6 {
+                HStack(spacing: 6) {
+                    Image(systemName: "text.insert")
+                        .font(.system(size: 14, weight: .bold))
+                    Text("다음 재생")
+                        .font(.system(size: 12, weight: .bold))
+                }
+                .foregroundStyle(.white)
+                .padding(.horizontal, 14)
+                .padding(.vertical, 8)
+                .background(Capsule().fill(KlangTheme.accent))
+                .padding(.leading, 16)
+                .opacity(min(1.0, Double(swipeX) / 56.0))
+            }
+
+            VStack(spacing: 0) {
             HStack(spacing: 12) {
                 Button {
                     KlangHaptics.light()
@@ -294,6 +414,13 @@ struct TrackRow: View {
                                     .font(.system(size: 13, weight: .medium))
                                     .foregroundStyle(KlangTheme.textSecondary)
                                     .lineLimit(1)
+                                if !track.durationText.isEmpty {
+                                    Text("· \(track.durationText)")
+                                        .font(.system(size: 12, weight: .medium))
+                                        .foregroundStyle(KlangTheme.textMuted)
+                                        .monospacedDigit()
+                                        .fixedSize()
+                                }
                             }
                         }
 
@@ -372,6 +499,38 @@ struct TrackRow: View {
                     .padding(.leading, rank != nil ? 114 : 82)
                     .padding(.trailing, 20)
             }
+            }
+            .background(KlangTheme.canvas.opacity(swipeX > 0 ? 1 : 0))
+            .offset(x: swipeX)
+            .simultaneousGesture(
+                DragGesture(minimumDistance: 24)
+                    .onChanged { val in
+                        guard enableQuickSwipe else { return }
+                        // Only engage when clearly swiping RIGHT (never fights vertical scrolling!)
+                        guard val.translation.width > 12,
+                              val.translation.width > abs(val.translation.height) * 1.6 else { return }
+                        let clamped = min(92, val.translation.width * 0.72)
+                        swipeX = clamped
+                        if clamped >= 54 && !didTriggerHaptic {
+                            didTriggerHaptic = true
+                            KlangHaptics.medium()
+                        } else if clamped < 54 {
+                            didTriggerHaptic = false
+                        }
+                    }
+                    .onEnded { _ in
+                        guard enableQuickSwipe else { return }
+                        let fired = swipeX >= 54
+                        didTriggerHaptic = false
+                        withAnimation(.spring(response: 0.28, dampingFraction: 0.82)) {
+                            swipeX = 0
+                        }
+                        if fired {
+                            onPlayNext()
+                            ToastManager.shared.show("바로 다음에 재생됩니다", icon: "text.insert")
+                        }
+                    }
+            )
         }
     }
 }

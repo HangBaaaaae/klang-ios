@@ -46,11 +46,19 @@ final class AudioPlayerManager: ObservableObject {
         didSet { UserDefaults.standard.set(lyricFontScale, forKey: "klang_lyric_font_scale") }
     }
 
-    // Lyrics Multi-Candidate Selection, Translation & Per-Track Sync Offset
+    /// Crossfade duration in seconds (0 = off / gapless, 3 = 3s, 5 = 5s)
+    @Published var crossfadeSeconds: Double = {
+        UserDefaults.standard.double(forKey: "klang_crossfade_seconds")
+    }() {
+        didSet { UserDefaults.standard.set(crossfadeSeconds, forKey: "klang_crossfade_seconds") }
+    }
+
+    // Lyrics Multi-Candidate Selection, Translation, SponsorBlock MV Intro Offset & Manual Sync Offset
     @Published var lyricCandidates: [LyricCandidate] = []
     @Published var selectedLyrics: LyricCandidate?
     @Published var isLoadingLyrics: Bool = false
     @Published var lyricsOffsetSeconds: Double = 0.0
+    @Published var autoIntroOffsetSeconds: Double = 0.0
     @Published var showLyricsTranslation: Bool = false
     @Published var translatedLines: [String] = []
     @Published var isTranslatingLyrics: Bool = false
@@ -62,15 +70,22 @@ final class AudioPlayerManager: ObservableObject {
     let dsp = OndaDSPEngine()
     private weak var library: LibraryStore?
 
-    private let player = AVPlayer()
+    // Dual-Deck AVPlayer for true 0ms Gapless & Equal-Power Crossfade!
+    private var activePlayer = AVPlayer()
+    private var standbyPlayer = AVPlayer()
     private var timeObserver: Any?
+    private weak var observedPlayer: AVPlayer?
     private var endObserver: NSObjectProtocol?
     private var itemStatusCancellable: AnyCancellable?
     private var timeControlCancellable: AnyCancellable?
+
     private var playTask: Task<Void, Never>?
     private var lyricsTask: Task<Void, Never>?
     private var translateTask: Task<Void, Never>?
     private var prefetchItemTask: Task<Void, Never>?
+    private var crossfadeTask: Task<Void, Never>?
+    private var isCrossfading: Bool = false
+
     private var sleepTimer: Timer?
     private var artworkImage: UIImage?
     private var activeStream: ResolvedAudioStream?
@@ -79,12 +94,26 @@ final class AudioPlayerManager: ObservableObject {
     private var pendingRestoredStart: Bool = false
     private var lastSessionSaveTime: Date = .distantPast
 
-    /// Pre-built AVPlayerItem for the upcoming track so Next/auto-advance starts in <50ms!
+    /// Pre-built AVPlayerItem for the upcoming track so Next/Crossfade starts in <50ms!
     private var preparedNext: (videoId: String, stream: ResolvedAudioStream, item: AVPlayerItem)?
 
     private let lyricsChoiceKeyPrefix = "klang_lyr_choice_"
     private let lyricsOffsetKeyPrefix = "klang_lyr_offset_"
     private let sessionFileURL: URL
+
+    /// Effective timestamp for synced & syllable karaoke lyrics (combines manual offset + SponsorBlock MV intro alignment).
+    var effectiveLyricTime: Double {
+        max(0, currentTime + lyricsOffsetSeconds - autoIntroOffsetSeconds)
+    }
+
+    /// The next track that will play in sequence (used for Cover Mode subtle "Next Up" hint).
+    var upcomingTrack: Track? {
+        guard !queue.isEmpty, currentIndex >= 0 else { return nil }
+        let nextIdx = currentIndex + 1
+        if nextIdx < queue.count { return queue[nextIdx] }
+        if repeatMode == .all { return queue.first }
+        return nil
+    }
 
     var sleepTimerBadgeText: String? {
         if sleepAtEndOfTrack { return "이 곡 후 종료" }
@@ -98,15 +127,19 @@ final class AudioPlayerManager: ObservableObject {
         let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first!
         self.sessionFileURL = docs.appendingPathComponent("klang_player_session_v1.json")
 
-        // Instant playback start (avoid 1-2s conservative AVFoundation stalling wait!)
-        player.automaticallyWaitsToMinimizeStalling = false
+        activePlayer.automaticallyWaitsToMinimizeStalling = false
+        standbyPlayer.automaticallyWaitsToMinimizeStalling = false
+
         configureAudioSession()
         configureRemoteCommands()
-        observeTime()
-        observeTimeControlStatus()
+        attachObserversToActivePlayer()
         observeEndOfTrack()
         observeAudioInterruptions()
         restoreSession()
+
+        NetworkMonitor.shared.registerReconnectHandler { [weak self] in
+            self?.recoverAfterNetworkReconnect()
+        }
     }
 
     func attachLibrary(_ store: LibraryStore) {
@@ -157,22 +190,43 @@ final class AudioPlayerManager: ObservableObject {
         startTrack(shuffled[0])
     }
 
+    /// Starts an infinite radio station seeded from the selected track!
+    func startRadio(from track: Track) {
+        pendingRestoredStart = false
+        isShuffled = false
+        queue = [track]
+        currentIndex = 0
+        startTrack(track)
+        Task { [weak self] in
+            let related = await InnertubeService.shared.fetchRadioQueue(seedVideoId: track.videoId, seedArtist: track.artist)
+            guard let self, self.currentTrack?.videoId == track.videoId, !related.isEmpty else { return }
+            let existing = Set(self.queue.map(\.videoId))
+            let fresh = related.filter { !existing.contains($0.videoId) }
+            if !fresh.isEmpty {
+                self.queue.append(contentsOf: fresh)
+                self.saveSession(force: true)
+                self.prefetchUpcoming()
+            }
+        }
+    }
+
     func togglePlayPause() {
         guard let track = currentTrack else { return }
-        // If restored from previous app session, resolve and start from saved position on first play tap!
-        if pendingRestoredStart || player.currentItem == nil {
+        if pendingRestoredStart || activePlayer.currentItem == nil {
             let resumeSec = currentTime
             pendingRestoredStart = false
             startTrack(track, seekToAfterStart: resumeSec > 1.5 ? resumeSec : nil)
             return
         }
         if isPlaying {
-            player.pause()
+            cancelCrossfade()
+            activePlayer.pause()
             isPlaying = false
             saveSession(force: true)
         } else {
             activateAudioSession()
-            player.playImmediately(atRate: playbackRate)
+            if activePlayer.volume < 0.05 { activePlayer.volume = 1.0 }
+            activePlayer.playImmediately(atRate: playbackRate)
             isPlaying = true
         }
         updateNowPlayingInfo()
@@ -181,15 +235,16 @@ final class AudioPlayerManager: ObservableObject {
     func setPlaybackRate(_ rate: Float) {
         let clamped = max(0.5, min(2.0, rate))
         playbackRate = clamped
-        player.currentItem?.audioTimePitchAlgorithm = abs(clamped - 1.0) > 0.01 ? .timeDomain : .spectral
+        activePlayer.currentItem?.audioTimePitchAlgorithm = abs(clamped - 1.0) > 0.01 ? .timeDomain : .spectral
         if isPlaying {
-            player.rate = clamped
+            activePlayer.rate = clamped
         }
         updateNowPlayingInfo()
     }
 
     func seek(to seconds: Double) {
         let clamped = max(0, min(seconds, max(duration, 1)))
+        cancelCrossfade()
         if pendingRestoredStart {
             currentTime = clamped
             saveSession(force: true)
@@ -197,7 +252,7 @@ final class AudioPlayerManager: ObservableObject {
         }
         let cm = CMTime(seconds: clamped, preferredTimescale: 600)
         dsp.bridge.resetFiltersOnly()
-        player.seek(to: cm, toleranceBefore: .zero, toleranceAfter: .zero) { [weak self] _ in
+        activePlayer.seek(to: cm, toleranceBefore: .zero, toleranceAfter: .zero) { [weak self] _ in
             Task { @MainActor in
                 self?.currentTime = clamped
                 self?.updateNowPlayingInfo()
@@ -206,10 +261,29 @@ final class AudioPlayerManager: ObservableObject {
         }
     }
 
+    private func computeNextIndex(userInitiated: Bool) -> Int? {
+        guard !queue.isEmpty else { return nil }
+        if isShuffled && queue.count > 1 {
+            var nextIdx = Int.random(in: 0..<queue.count)
+            if nextIdx == currentIndex {
+                nextIdx = (currentIndex + 1) % queue.count
+            }
+            return nextIdx
+        }
+        let nextIdx = currentIndex + 1
+        if nextIdx < queue.count {
+            return nextIdx
+        } else if repeatMode == .all {
+            return 0
+        }
+        return nil
+    }
+
     func nextTrack(userInitiated: Bool = true) {
+        cancelCrossfade()
         if !userInitiated && sleepAtEndOfTrack {
             sleepAtEndOfTrack = false
-            player.pause()
+            activePlayer.pause()
             isPlaying = false
             updateNowPlayingInfo()
             saveSession(force: true)
@@ -218,25 +292,13 @@ final class AudioPlayerManager: ObservableObject {
         guard !queue.isEmpty else { return }
         if !userInitiated && repeatMode == .one {
             seek(to: 0)
-            player.playImmediately(atRate: playbackRate)
+            activePlayer.playImmediately(atRate: playbackRate)
             isPlaying = true
             return
         }
-        if isShuffled && queue.count > 1 {
-            var nextIdx = Int.random(in: 0..<queue.count)
-            if nextIdx == currentIndex {
-                nextIdx = (currentIndex + 1) % queue.count
-            }
-            playAt(index: nextIdx)
-            return
-        }
-        let nextIdx = currentIndex + 1
-        if nextIdx < queue.count {
-            playAt(index: nextIdx)
-        } else if repeatMode == .all {
-            playAt(index: 0)
+        if let targetIdx = computeNextIndex(userInitiated: userInitiated) {
+            playAt(index: targetIdx)
         } else if !userInitiated && autoplayEnabled, let seed = currentTrack {
-            // Seamless Autoplay: fetch related songs when reaching the end of the queue!
             isLoading = true
             Task { [weak self] in
                 guard let self else { return }
@@ -262,6 +324,7 @@ final class AudioPlayerManager: ObservableObject {
     }
 
     func previousTrack() {
+        cancelCrossfade()
         if currentTime > 3.5 {
             seek(to: 0)
             return
@@ -277,7 +340,7 @@ final class AudioPlayerManager: ObservableObject {
         }
     }
 
-    // MARK: - Queue Editing (Bug-Free Index Management!)
+    // MARK: - Queue Editing
 
     func appendToQueue(_ track: Track) {
         if queue.isEmpty {
@@ -297,7 +360,6 @@ final class AudioPlayerManager: ObservableObject {
         let curId = currentTrack?.videoId
         if track.videoId == curId { return }
         queue.removeAll { $0.videoId == track.videoId }
-        // CRITICAL FIX: Recalculate currentIndex after removing an item that may have been BEFORE currentIndex!
         if let curId, let refreshedIdx = queue.firstIndex(where: { $0.videoId == curId }) {
             currentIndex = refreshedIdx
         }
@@ -313,8 +375,9 @@ final class AudioPlayerManager: ObservableObject {
         if index == currentIndex {
             queue.remove(at: index)
             if queue.isEmpty {
-                player.pause()
-                player.replaceCurrentItem(with: nil)
+                cancelCrossfade()
+                activePlayer.pause()
+                activePlayer.replaceCurrentItem(with: nil)
                 currentTrack = nil
                 currentIndex = -1
                 isPlaying = false
@@ -358,7 +421,7 @@ final class AudioPlayerManager: ObservableObject {
         saveSession(force: true)
     }
 
-    // MARK: - Sleep Timer
+    // MARK: - Sleep Timer with Smooth 15-Second Volume Fadeout
 
     func setSleepTimer(minutes: Int) {
         cancelSleepTimer()
@@ -369,12 +432,18 @@ final class AudioPlayerManager: ObservableObject {
                 guard let self, let rem = self.sleepSecondsRemaining else { return }
                 if rem <= 1 {
                     self.cancelSleepTimer()
-                    self.player.pause()
+                    self.activePlayer.pause()
+                    self.activePlayer.volume = 1.0
                     self.isPlaying = false
                     self.updateNowPlayingInfo()
                     self.saveSession(force: true)
                 } else {
-                    self.sleepSecondsRemaining = rem - 1
+                    let nextRem = rem - 1
+                    self.sleepSecondsRemaining = nextRem
+                    // Smooth 15-second linear fadeout before sleep pause!
+                    if nextRem <= 15 && !self.isCrossfading {
+                        self.activePlayer.volume = max(0.02, Float(nextRem) / 15.0)
+                    }
                 }
             }
         }
@@ -390,6 +459,9 @@ final class AudioPlayerManager: ObservableObject {
         sleepTimer = nil
         sleepSecondsRemaining = nil
         sleepAtEndOfTrack = false
+        if !isCrossfading {
+            activePlayer.volume = 1.0
+        }
     }
 
     // MARK: - Lyrics Sync Offset, Candidate Picker & Korean Translation
@@ -412,6 +484,9 @@ final class AudioPlayerManager: ObservableObject {
         translatedLines = []
         if let vid = currentTrack?.videoId {
             UserDefaults.standard.set(candidate.id, forKey: lyricsChoiceKeyPrefix + vid)
+            Task.detached(priority: .utility) {
+                await LyricsService.shared.persistSelectedCandidate(candidate, for: vid)
+            }
         }
         runTranslationIfNeeded()
     }
@@ -462,10 +537,10 @@ final class AudioPlayerManager: ObservableObject {
 
     var liveLyricPreviewPair: (current: String, next: String)? {
         guard let lyr = selectedLyrics, lyr.isSynced else { return nil }
-        let t = currentTime + lyricsOffsetSeconds
+        let t = effectiveLyricTime
         var activeIdx: Int?
         for (idx, line) in lyr.syncedLines.enumerated() {
-            if line.timeSeconds <= t + 0.12 {
+            if line.timeSeconds <= t + 0.10 {
                 activeIdx = idx
             } else {
                 break
@@ -482,9 +557,102 @@ final class AudioPlayerManager: ObservableObject {
         return nil
     }
 
-    // MARK: - Core Streaming (Instant Pre-Warmed Item + Offline-First + Expired Stream Auto-Recovery)
+    // MARK: - Dual-Deck Equal-Power Crossfade Engine
+
+    private func checkCrossfadeTrigger(currentSec: Double) {
+        guard crossfadeSeconds >= 1.5,
+              !isCrossfading,
+              isPlaying,
+              !sleepAtEndOfTrack,
+              repeatMode != .one,
+              duration > crossfadeSeconds + 6.0,
+              duration - currentSec <= crossfadeSeconds else { return }
+
+        guard let nextIdx = computeNextIndex(userInitiated: false),
+              nextIdx != currentIndex,
+              nextIdx >= 0 && nextIdx < queue.count else { return }
+
+        let nextTrack = queue[nextIdx]
+        guard let pre = preparedNext, pre.videoId == nextTrack.videoId else { return }
+
+        // Start Equal-Power Crossfade on Standby Deck!
+        isCrossfading = true
+        preparedNext = nil
+
+        let outgoing = activePlayer
+        let incoming = standbyPlayer
+        activePlayer = incoming
+        standbyPlayer = outgoing
+
+        // Swap metadata & UI to incoming track immediately
+        currentIndex = nextIdx
+        currentTrack = nextTrack
+        activeStream = pre.stream
+        currentTime = 0
+        duration = pre.stream.durationSeconds ?? Double(nextTrack.durationSeconds)
+        isPlayingOffline = pre.stream.url.isFileURL
+        errorMessage = nil
+        artworkImage = nil
+        lyricCandidates = []
+        selectedLyrics = nil
+        translatedLines = []
+        autoIntroOffsetSeconds = 0
+        lyricsOffsetSeconds = UserDefaults.standard.double(forKey: lyricsOffsetKeyPrefix + nextTrack.videoId)
+        library?.recordPlay(nextTrack)
+
+        incoming.volume = 0.0
+        incoming.replaceCurrentItem(with: pre.item)
+        attachObserversToActivePlayer()
+        activatePreparedItemObservers(pre.item, stream: pre.stream, attachTap: dsp.isProcessingActive, bridge: dsp.bridge, videoId: nextTrack.videoId, seekTo: nil)
+        incoming.playImmediately(atRate: playbackRate)
+
+        updateNowPlayingInfo()
+        loadArtworkForLockScreen(nextTrack)
+        loadLyricsForTrack(nextTrack)
+        saveSession(force: true)
+        prefetchUpcoming()
+        if !pre.stream.url.isFileURL {
+            AudioCacheManager.shared.cacheInBackground(videoId: nextTrack.videoId, stream: pre.stream)
+        }
+
+        let fadeDur = crossfadeSeconds
+        crossfadeTask?.cancel()
+        crossfadeTask = Task { [weak self] in
+            let steps = max(12, Int(fadeDur * 25.0))
+            let stepNs = UInt64((fadeDur / Double(steps)) * 1_000_000_000)
+            for s in 1...steps {
+                try? await Task.sleep(nanoseconds: stepNs)
+                guard !Task.isCancelled, let self else { return }
+                let p = Double(s) / Double(steps)
+                // Equal-power curve: sin/cos maintains constant perceived loudness with zero mid-dip!
+                incoming.volume = Float(sin(p * .pi / 2.0))
+                outgoing.volume = Float(cos(p * .pi / 2.0))
+            }
+            guard !Task.isCancelled, let self else { return }
+            outgoing.pause()
+            outgoing.replaceCurrentItem(with: nil)
+            outgoing.volume = 1.0
+            incoming.volume = 1.0
+            self.isCrossfading = false
+        }
+    }
+
+    private func cancelCrossfade() {
+        crossfadeTask?.cancel()
+        crossfadeTask = nil
+        if isCrossfading {
+            standbyPlayer.pause()
+            standbyPlayer.replaceCurrentItem(with: nil)
+            standbyPlayer.volume = 1.0
+            activePlayer.volume = 1.0
+            isCrossfading = false
+        }
+    }
+
+    // MARK: - Core Streaming (Offline -> 250MB LRU Cache -> Pre-Warmed Item -> Seoul CDN Stream)
 
     private func startTrack(_ track: Track, seekToAfterStart: Double? = nil) {
+        cancelCrossfade()
         playTask?.cancel()
         lyricsTask?.cancel()
         translateTask?.cancel()
@@ -501,10 +669,12 @@ final class AudioPlayerManager: ObservableObject {
         selectedLyrics = nil
         translatedLines = []
         isTranslatingLyrics = false
+        autoIntroOffsetSeconds = 0.0
         lyricsOffsetSeconds = UserDefaults.standard.double(forKey: lyricsOffsetKeyPrefix + track.videoId)
         library?.recordPlay(track)
 
         activateAudioSession()
+        activePlayer.volume = 1.0
         updateNowPlayingInfo()
         loadArtworkForLockScreen(track)
         loadLyricsForTrack(track)
@@ -518,7 +688,7 @@ final class AudioPlayerManager: ObservableObject {
         activeStream = nil
         itemStatusCancellable?.cancel()
 
-        // FAST PATH 1: If we already pre-warmed the exact AVPlayerItem for this next track -> <50ms INSTANT!
+        // FAST PATH 1: Pre-warmed AVPlayerItem for next track -> <50ms INSTANT!
         if seekToAfterStart == nil,
            let pre = preparedNext,
            pre.videoId == track.videoId {
@@ -528,44 +698,65 @@ final class AudioPlayerManager: ObservableObject {
                 duration = realDur
             }
             isPlayingOffline = pre.stream.url.isFileURL
-            activatePreparedItem(pre.item, stream: pre.stream, rate: rate, attachTap: useDSP, bridge: bridge, videoId: track.videoId, seekTo: nil)
+            playItemOnActiveDeck(pre.item, stream: pre.stream, rate: rate, attachTap: useDSP, bridge: bridge, videoId: track.videoId, seekTo: nil)
             prefetchUpcoming()
+            if !pre.stream.url.isFileURL {
+                AudioCacheManager.shared.cacheInBackground(videoId: track.videoId, stream: pre.stream)
+            }
             return
         }
         preparedNext = nil
 
+        // FAST PATH 2: Offline Saved OR 250MB Automatic LRU Audio Cache -> 0ms LOCAL PLAYBACK!
+        if let localURL = OfflineDownloadManager.shared.localFileURL(for: track.videoId)
+            ?? AudioCacheManager.shared.cachedFileURL(for: track.videoId) {
+            let localStream = ResolvedAudioStream(
+                url: localURL,
+                userAgent: "",
+                durationSeconds: track.durationSeconds > 0 ? Double(track.durationSeconds) : nil,
+                contentLength: nil
+            )
+            isPlayingOffline = OfflineDownloadManager.shared.localFileURL(for: track.videoId) != nil
+            activeStream = localStream
+            let item = makePlayerItem(stream: localStream, rate: rate)
+            playItemOnActiveDeck(item, stream: localStream, rate: rate, attachTap: useDSP, bridge: bridge, videoId: track.videoId, seekTo: seekToAfterStart)
+            prefetchUpcoming()
+            return
+        }
+
+        // STREAM PATH: Resolve via dedicated KR Seoul CDN session & cache in background for 0ms replays!
         playTask = Task { [weak self] in
             guard let self else { return }
             do {
-                let resolved: ResolvedAudioStream
-                if let local = OfflineDownloadManager.shared.localFileURL(for: track.videoId) {
-                    resolved = ResolvedAudioStream(
-                        url: local,
-                        userAgent: "",
-                        durationSeconds: track.durationSeconds > 0 ? Double(track.durationSeconds) : nil,
-                        contentLength: nil
-                    )
-                    self.isPlayingOffline = true
-                } else {
-                    resolved = try await StreamResolver.shared.resolveAudio(videoId: track.videoId)
-                    self.isPlayingOffline = false
-                }
+                let resolved = try await StreamResolver.shared.resolveAudio(videoId: track.videoId)
                 guard !Task.isCancelled else { return }
+                self.isPlayingOffline = false
                 self.activeStream = resolved
                 if let realDur = resolved.durationSeconds, realDur > 1 {
                     self.duration = realDur
                 }
                 let item = self.makePlayerItem(stream: resolved, rate: rate)
-                self.activatePreparedItem(item, stream: resolved, rate: rate, attachTap: useDSP, bridge: bridge, videoId: track.videoId, seekTo: seekToAfterStart)
+                self.playItemOnActiveDeck(item, stream: resolved, rate: rate, attachTap: useDSP, bridge: bridge, videoId: track.videoId, seekTo: seekToAfterStart)
                 self.prefetchUpcoming()
+                AudioCacheManager.shared.cacheInBackground(videoId: track.videoId, stream: resolved)
             } catch {
                 guard !Task.isCancelled else { return }
                 self.isLoading = false
                 self.isPlaying = false
-                self.errorMessage = "스트림 추출 실패 (\(error.localizedDescription))"
+                if !NetworkMonitor.shared.isConnected {
+                    self.errorMessage = "오프라인 상태입니다. 저장된 곡만 재생할 수 있습니다."
+                } else {
+                    self.errorMessage = "스트림 추출 실패 (\(error.localizedDescription))"
+                }
                 await StreamResolver.shared.invalidate(videoId: track.videoId)
             }
         }
+    }
+
+    private func recoverAfterNetworkReconnect() {
+        guard let track = currentTrack, errorMessage != nil, !isPlaying else { return }
+        let resumeSec = currentTime
+        startTrack(track, seekToAfterStart: resumeSec > 1.5 ? resumeSec : nil)
     }
 
     private func makePlayerItem(stream: ResolvedAudioStream, rate: Float) -> AVPlayerItem {
@@ -575,7 +766,6 @@ final class AudioPlayerManager: ObservableObject {
         }
         let asset = AVURLAsset(url: stream.url, options: opts)
         let item = AVPlayerItem(asset: asset)
-        // Ultra-fast 1.5s initial buffer for crisp start latency
         item.preferredForwardBufferDuration = 1.5
         if let realDur = stream.durationSeconds, realDur > 1 {
             item.forwardPlaybackEndTime = CMTime(seconds: realDur, preferredTimescale: 600)
@@ -584,7 +774,7 @@ final class AudioPlayerManager: ObservableObject {
         return item
     }
 
-    private func activatePreparedItem(
+    private func playItemOnActiveDeck(
         _ item: AVPlayerItem,
         stream: ResolvedAudioStream,
         rate: Float,
@@ -594,7 +784,24 @@ final class AudioPlayerManager: ObservableObject {
         seekTo: Double?
     ) {
         guard currentTrack?.videoId == videoId else { return }
+        activatePreparedItemObservers(item, stream: stream, attachTap: attachTap, bridge: bridge, videoId: videoId, seekTo: seekTo)
+        if attachTap {
+            bridge.resetAll()
+        }
+        activePlayer.replaceCurrentItem(with: item)
+        activePlayer.playImmediately(atRate: rate)
+        isPlaying = true
+        updateNowPlayingInfo()
+    }
 
+    private func activatePreparedItemObservers(
+        _ item: AVPlayerItem,
+        stream: ResolvedAudioStream,
+        attachTap: Bool,
+        bridge: OndaDSPBridge,
+        videoId: String,
+        seekTo: Double?
+    ) {
         itemStatusCancellable = item.publisher(for: \.status)
             .receive(on: DispatchQueue.main)
             .sink { [weak self] status in
@@ -604,16 +811,15 @@ final class AudioPlayerManager: ObservableObject {
                     self.errorMessage = nil
                     if let target = seekTo, target > 1.0 {
                         let cm = CMTime(seconds: target, preferredTimescale: 600)
-                        self.player.seek(to: cm, toleranceBefore: .zero, toleranceAfter: .zero)
+                        self.activePlayer.seek(to: cm, toleranceBefore: .zero, toleranceAfter: .zero)
                     }
                     self.updateNowPlayingInfo()
                 } else if status == .failed {
                     if attachTap && !self.tapFallbackUsed, let st = self.activeStream {
                         self.tapFallbackUsed = true
                         let fallbackItem = self.makePlayerItem(stream: st, rate: self.playbackRate)
-                        self.activatePreparedItem(fallbackItem, stream: st, rate: self.playbackRate, attachTap: false, bridge: bridge, videoId: videoId, seekTo: self.currentTime)
-                    } else if !self.isPlayingOffline && !self.streamRecoveryUsed {
-                        // Automatic expired-URL recovery (e.g. after long background pause!)
+                        self.playItemOnActiveDeck(fallbackItem, stream: st, rate: self.playbackRate, attachTap: false, bridge: bridge, videoId: videoId, seekTo: self.currentTime)
+                    } else if !stream.url.isFileURL && !self.streamRecoveryUsed {
                         self.streamRecoveryUsed = true
                         let resumeSec = self.currentTime
                         self.isLoading = true
@@ -630,7 +836,7 @@ final class AudioPlayerManager: ObservableObject {
                             }
                             self.activeStream = fresh
                             let retryItem = self.makePlayerItem(stream: fresh, rate: self.playbackRate)
-                            self.activatePreparedItem(retryItem, stream: fresh, rate: self.playbackRate, attachTap: self.dsp.isProcessingActive, bridge: bridge, videoId: videoId, seekTo: resumeSec > 1.0 ? resumeSec : nil)
+                            self.playItemOnActiveDeck(retryItem, stream: fresh, rate: self.playbackRate, attachTap: self.dsp.isProcessingActive, bridge: bridge, videoId: videoId, seekTo: resumeSec > 1.0 ? resumeSec : nil)
                         }
                     } else {
                         self.isLoading = false
@@ -642,36 +848,26 @@ final class AudioPlayerManager: ObservableObject {
             }
 
         if attachTap {
-            bridge.resetAll()
-        }
-        player.replaceCurrentItem(with: item)
-        player.playImmediately(atRate: rate)
-        isPlaying = true
-        updateNowPlayingInfo()
-
-        // ONLY attach CoreAudio MTAudioProcessingTap when user actually enabled DSP/EQ!
-        // Saves CPU, battery, and eliminates extra header range-request latency!
-        if attachTap {
             let asset = item.asset
             Task { [weak self] in
                 guard let audioTrack = try? await asset.loadTracks(withMediaType: .audio).first else { return }
-                guard let self, self.currentTrack?.videoId == videoId, self.player.currentItem === item else { return }
+                guard let self, self.currentTrack?.videoId == videoId, self.activePlayer.currentItem === item else { return }
                 AudioTapProcessor.attach(to: item, track: audioTrack, bridge: bridge)
             }
         }
     }
 
-    /// Dual prefetch (+1 and +2) AND pre-warm the +1 AVPlayerItem for <50ms instant track transitions!
+    /// Dual prefetch (+1 and +2) AND pre-warm the +1 AVPlayerItem for <50ms instant/crossfade transitions!
     private func prefetchUpcoming() {
         prefetchItemTask?.cancel()
         let nextIdx1 = currentIndex + 1
         guard nextIdx1 >= 0 && nextIdx1 < queue.count else { return }
         let nextTrack1 = queue[nextIdx1]
 
-        // Also prefetch +2 stream URL in background
         if currentIndex + 2 < queue.count {
             let vid2 = queue[currentIndex + 2].videoId
-            if OfflineDownloadManager.shared.localFileURL(for: vid2) == nil {
+            if OfflineDownloadManager.shared.localFileURL(for: vid2) == nil
+                && AudioCacheManager.shared.cachedFileURL(for: vid2) == nil {
                 Task.detached(priority: .utility) {
                     _ = try? await StreamResolver.shared.resolveAudio(videoId: vid2)
                 }
@@ -682,7 +878,8 @@ final class AudioPlayerManager: ObservableObject {
         prefetchItemTask = Task { [weak self] in
             guard let self else { return }
             let resolved: ResolvedAudioStream?
-            if let local = OfflineDownloadManager.shared.localFileURL(for: nextTrack1.videoId) {
+            if let local = OfflineDownloadManager.shared.localFileURL(for: nextTrack1.videoId)
+                ?? AudioCacheManager.shared.cachedFileURL(for: nextTrack1.videoId) {
                 resolved = ResolvedAudioStream(
                     url: local,
                     userAgent: "",
@@ -702,8 +899,11 @@ final class AudioPlayerManager: ObservableObject {
         isLoadingLyrics = true
         let savedChoiceId = UserDefaults.standard.string(forKey: lyricsChoiceKeyPrefix + track.videoId)
         lyricsTask = Task { [weak self] in
-            let list = await LyricsService.shared.fetchCandidates(for: track)
+            async let listTask = LyricsService.shared.fetchCandidates(for: track)
+            async let introTask = LyricsService.shared.fetchSponsorBlockIntroOffset(videoId: track.videoId)
+            let (list, introOffset) = await (listTask, introTask)
             guard !Task.isCancelled else { return }
+            self?.autoIntroOffsetSeconds = introOffset
             self?.lyricCandidates = list
             if let savedChoiceId, let matched = list.first(where: { $0.id == savedChoiceId }) {
                 self?.selectedLyrics = matched
@@ -715,7 +915,7 @@ final class AudioPlayerManager: ObservableObject {
         }
     }
 
-    // MARK: - Session Persistence (Restores Last Track & Queue on Relaunch!)
+    // MARK: - Session Persistence
 
     private func saveSession(force: Bool = false) {
         let now = Date()
@@ -755,9 +955,11 @@ final class AudioPlayerManager: ObservableObject {
         pendingRestoredStart = true
         if let track = currentTrack {
             loadLyricsForTrack(track)
-            // Warm up stream URL in background so tapping Play is instant!
-            Task.detached(priority: .utility) {
-                await StreamResolver.shared.prefetch(videoIds: [track.videoId], limit: 1)
+            if OfflineDownloadManager.shared.localFileURL(for: track.videoId) == nil
+                && AudioCacheManager.shared.cachedFileURL(for: track.videoId) == nil {
+                Task.detached(priority: .utility) {
+                    await StreamResolver.shared.prefetch(videoIds: [track.videoId], limit: 1)
+                }
             }
         }
     }
@@ -843,7 +1045,6 @@ final class AudioPlayerManager: ObservableObject {
 
     private func loadArtworkForLockScreen(_ track: Track) {
         guard let url = track.highResArtworkURL else { return }
-        // Instant 0ms cache hit if already loaded on screen!
         if let cached = ArtworkMemoryCache.shared.image(for: url) {
             self.artworkImage = cached
             self.updateNowPlayingInfo()
@@ -859,44 +1060,52 @@ final class AudioPlayerManager: ObservableObject {
         }
     }
 
-    // MARK: - Observers
+    // MARK: - Observers (Dynamic Active-Deck Attachment)
 
-    private func observeTime() {
-        // 0.10s cadence for razor-sharp K-POP / rap synced lyrics at 120Hz ProMotion!
-        let interval = CMTime(seconds: 0.10, preferredTimescale: 600)
-        timeObserver = player.addPeriodicTimeObserver(forInterval: interval, queue: .main) { [weak self] time in
+    private func attachObserversToActivePlayer() {
+        if let oldObs = timeObserver, let oldPlayer = observedPlayer {
+            oldPlayer.removeTimeObserver(oldObs)
+        }
+        timeObserver = nil
+        timeControlCancellable?.cancel()
+
+        let target = activePlayer
+        observedPlayer = target
+
+        // 0.06s cadence for silky-smooth Apple Music syllable karaoke fill at 120Hz ProMotion!
+        let interval = CMTime(seconds: 0.06, preferredTimescale: 600)
+        timeObserver = target.addPeriodicTimeObserver(forInterval: interval, queue: .main) { [weak self] time in
             Task { @MainActor [weak self] in
-                guard let self, !self.pendingRestoredStart else { return }
+                guard let self, self.activePlayer === target, !self.pendingRestoredStart else { return }
                 let sec = time.seconds
                 if sec.isFinite && sec >= 0 {
                     self.currentTime = sec
+                    self.checkCrossfadeTrigger(currentSec: sec)
                 }
                 if let realDur = self.activeStream?.durationSeconds, realDur > 1 {
                     self.duration = realDur
-                } else if let itemDur = self.player.currentItem?.duration.seconds, itemDur.isFinite && itemDur > 0 {
+                } else if let itemDur = target.currentItem?.duration.seconds, itemDur.isFinite && itemDur > 0 {
                     self.duration = itemDur
                 }
                 self.saveSession(force: false)
             }
         }
-    }
 
-    private func observeTimeControlStatus() {
-        timeControlCancellable = player.publisher(for: \.timeControlStatus)
+        timeControlCancellable = target.publisher(for: \.timeControlStatus)
             .receive(on: DispatchQueue.main)
             .sink { [weak self] status in
-                guard let self, !self.pendingRestoredStart else { return }
+                guard let self, self.activePlayer === target, !self.pendingRestoredStart else { return }
                 switch status {
                 case .playing:
                     self.isPlaying = true
                     self.isLoading = false
                     self.updateNowPlayingInfo()
                 case .waitingToPlayAtSpecifiedRate:
-                    if self.player.currentItem != nil {
+                    if target.currentItem != nil {
                         self.isLoading = true
                     }
                 case .paused:
-                    if self.player.currentItem?.status == .readyToPlay {
+                    if target.currentItem?.status == .readyToPlay {
                         self.isPlaying = false
                         self.isLoading = false
                         self.updateNowPlayingInfo()
@@ -916,7 +1125,7 @@ final class AudioPlayerManager: ObservableObject {
             Task { @MainActor [weak self] in
                 guard let self,
                       let item = note.object as? AVPlayerItem,
-                      item === self.player.currentItem else { return }
+                      item === self.activePlayer.currentItem else { return }
                 self.nextTrack(userInitiated: false)
             }
         }
@@ -934,6 +1143,7 @@ final class AudioPlayerManager: ObservableObject {
             Task { @MainActor [weak self] in
                 guard let self else { return }
                 if type == .began {
+                    self.cancelCrossfade()
                     self.isPlaying = false
                     self.updateNowPlayingInfo()
                     self.saveSession(force: true)
@@ -941,7 +1151,7 @@ final class AudioPlayerManager: ObservableObject {
                           let optVal = info[AVAudioSessionInterruptionOptionKey] as? UInt,
                           AVAudioSession.InterruptionOptions(rawValue: optVal).contains(.shouldResume) {
                     self.activateAudioSession()
-                    self.player.playImmediately(atRate: self.playbackRate)
+                    self.activePlayer.playImmediately(atRate: self.playbackRate)
                     self.isPlaying = true
                     self.updateNowPlayingInfo()
                 }
@@ -957,7 +1167,8 @@ final class AudioPlayerManager: ObservableObject {
                   let reasonVal = info[AVAudioSessionRouteChangeReasonKey] as? UInt,
                   AVAudioSession.RouteChangeReason(rawValue: reasonVal) == .oldDeviceUnavailable else { return }
             Task { @MainActor [weak self] in
-                self?.player.pause()
+                self?.cancelCrossfade()
+                self?.activePlayer.pause()
                 self?.isPlaying = false
                 self?.updateNowPlayingInfo()
                 self?.saveSession(force: true)

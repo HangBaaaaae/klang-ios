@@ -13,6 +13,7 @@ struct TrackActionSheet: View {
 
     @State private var showingPlaylists: Bool = false
     @State private var showNewPlaylistAlert: Bool = false
+    @State private var showArtistSheet: Bool = false
     @State private var newPlaylistName: String = ""
 
     private var isLiked: Bool { library.isLiked(track) }
@@ -81,6 +82,11 @@ struct TrackActionSheet: View {
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background(KlangTheme.canvas.ignoresSafeArea())
+        .sheet(isPresented: $showArtistSheet) {
+            NavigationStack {
+                ArtistDetailView(artistName: track.artist, player: player, library: library, showsCloseButton: true)
+            }
+        }
         .alert("새 플레이리스트", isPresented: $showNewPlaylistAlert) {
             TextField("플레이리스트 이름", text: $newPlaylistName)
             Button("취소", role: .cancel) {}
@@ -96,73 +102,97 @@ struct TrackActionSheet: View {
     }
 
     private var mainActionsBody: some View {
-        VStack(spacing: 2) {
-            actionRow(
-                icon: "text.insert",
-                title: "바로 다음에 재생",
-                subtitle: "현재 곡이 끝나면 바로 이어서 재생"
-            ) {
-                KlangHaptics.light()
-                player.playNext(track)
-                ToastManager.shared.show("바로 다음에 재생됩니다", icon: "text.insert")
-                dismiss()
-            }
-
-            actionRow(
-                icon: "text.append",
-                title: "재생 목록 끝에 추가",
-                subtitle: "대기열 맨 뒤에 곡을 추가"
-            ) {
-                KlangHaptics.light()
-                player.appendToQueue(track)
-                ToastManager.shared.show("재생 목록 끝에 추가했습니다", icon: "text.append")
-                dismiss()
-            }
-
-            actionRow(
-                icon: "plus.rectangle.on.folder",
-                title: "플레이리스트에 담기",
-                subtitle: library.playlists.isEmpty ? "새 플레이리스트 만들어 담기" : "\(library.playlists.count)개의 내 플레이리스트",
-                trailingChevron: true
-            ) {
-                KlangHaptics.selection()
-                withAnimation(.easeInOut(duration: 0.18)) {
-                    showingPlaylists = true
-                }
-            }
-
-            actionRow(
-                icon: isDownloaded ? "trash" : (isDownloading ? "arrow.down.circle.dotted" : "arrow.down.circle"),
-                title: isDownloaded ? "오프라인 저장 삭제" : (isDownloading ? "오프라인 저장 대기 중..." : "오프라인 저장"),
-                subtitle: isDownloaded ? "기기에 저장된 음원 파일 삭제" : "데이터 없이 비행기 모드에서도 재생",
-                accentTint: isDownloaded ? Color(red: 1.0, green: 0.45, blue: 0.48) : (isDownloading ? KlangTheme.accent : nil)
-            ) {
-                KlangHaptics.light()
-                if isDownloaded {
-                    offline.delete(videoId: track.videoId)
-                    ToastManager.shared.show("오프라인 저장 파일을 삭제했습니다", icon: "trash")
-                } else if !isDownloading {
-                    offline.download(track)
-                    ToastManager.shared.show("오프라인 저장을 시작합니다", icon: "arrow.down.circle.fill")
-                }
-                dismiss()
-            }
-
-            if let onRemoveFromPlaylist {
+        ScrollView(showsIndicators: false) {
+            VStack(spacing: 2) {
                 actionRow(
-                    icon: "minus.circle",
-                    title: "이 플레이리스트에서 제거",
-                    subtitle: "현재 플레이리스트에서만 곡을 뺍니다",
-                    accentTint: Color(red: 1.0, green: 0.45, blue: 0.48)
+                    icon: "text.insert",
+                    title: "바로 다음에 재생",
+                    subtitle: "현재 곡이 끝나면 바로 이어서 재생"
                 ) {
                     KlangHaptics.light()
-                    onRemoveFromPlaylist()
-                    ToastManager.shared.show("플레이리스트에서 제거했습니다", icon: "minus.circle")
+                    player.playNext(track)
+                    ToastManager.shared.show("바로 다음에 재생됩니다", icon: "text.insert")
                     dismiss()
                 }
+
+                actionRow(
+                    icon: "text.append",
+                    title: "재생 목록 끝에 추가",
+                    subtitle: "대기열 맨 뒤에 곡을 추가"
+                ) {
+                    KlangHaptics.light()
+                    player.appendToQueue(track)
+                    ToastManager.shared.show("재생 목록 끝에 추가했습니다", icon: "text.append")
+                    dismiss()
+                }
+
+                actionRow(
+                    icon: "dot.radiowaves.left.and.right",
+                    title: "비슷한 곡 라디오 시작",
+                    subtitle: "이 곡과 어울리는 노래를 계속 이어서 재생"
+                ) {
+                    KlangHaptics.medium()
+                    player.startRadio(from: track)
+                    ToastManager.shared.show("비슷한 곡 라디오를 시작합니다", icon: "dot.radiowaves.left.and.right")
+                    dismiss()
+                }
+
+                actionRow(
+                    icon: "person.wave.2",
+                    title: "아티스트 보기",
+                    subtitle: "\(track.artist)의 인기곡 및 앨범 보기",
+                    trailingChevron: true
+                ) {
+                    KlangHaptics.light()
+                    showArtistSheet = true
+                }
+
+                actionRow(
+                    icon: "plus.rectangle.on.folder",
+                    title: "플레이리스트에 담기",
+                    subtitle: library.playlists.isEmpty ? "새 플레이리스트 만들어 담기" : "\(library.playlists.count)개의 내 플레이리스트",
+                    trailingChevron: true
+                ) {
+                    KlangHaptics.selection()
+                    withAnimation(.easeInOut(duration: 0.18)) {
+                        showingPlaylists = true
+                    }
+                }
+
+                actionRow(
+                    icon: isDownloaded ? "trash" : (isDownloading ? "arrow.down.circle.dotted" : "arrow.down.circle"),
+                    title: isDownloaded ? "오프라인 저장 삭제" : (isDownloading ? "오프라인 저장 대기 중..." : "오프라인 저장"),
+                    subtitle: isDownloaded ? "기기에 저장된 음원 파일 삭제" : "데이터 없이 비행기 모드에서도 재생",
+                    accentTint: isDownloaded ? Color(red: 1.0, green: 0.45, blue: 0.48) : (isDownloading ? KlangTheme.accent : nil)
+                ) {
+                    KlangHaptics.light()
+                    if isDownloaded {
+                        offline.delete(videoId: track.videoId)
+                        ToastManager.shared.show("오프라인 저장 파일을 삭제했습니다", icon: "trash")
+                    } else if !isDownloading {
+                        offline.download(track)
+                        ToastManager.shared.show("오프라인 저장을 시작합니다", icon: "arrow.down.circle.fill")
+                    }
+                    dismiss()
+                }
+
+                if let onRemoveFromPlaylist {
+                    actionRow(
+                        icon: "minus.circle",
+                        title: "이 플레이리스트에서 제거",
+                        subtitle: "현재 플레이리스트에서만 곡을 뺍니다",
+                        accentTint: Color(red: 1.0, green: 0.45, blue: 0.48)
+                    ) {
+                        KlangHaptics.light()
+                        onRemoveFromPlaylist()
+                        ToastManager.shared.show("플레이리스트에서 제거했습니다", icon: "minus.circle")
+                        dismiss()
+                    }
+                }
             }
+            .padding(.top, 8)
+            .padding(.bottom, 16)
         }
-        .padding(.top, 8)
     }
 
     private var playlistPickerBody: some View {

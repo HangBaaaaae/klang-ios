@@ -6,6 +6,7 @@ struct SettingsSheet: View {
     @ObservedObject var library: LibraryStore
     @ObservedObject private var auth = KeychainAuthStore.shared
     @ObservedObject private var offline = OfflineDownloadManager.shared
+    @ObservedObject private var audioCache = AudioCacheManager.shared
     @Environment(\.dismiss) private var dismiss
 
     @State private var showLoginSheet: Bool = false
@@ -127,6 +128,20 @@ struct SettingsSheet: View {
                                 fontScaleButton("크게", scale: 1.2)
                             }
                         }
+
+                        Divider().background(Color.white.opacity(0.08))
+
+                        VStack(alignment: .leading, spacing: 8) {
+                            Text("곡 전환 크로스페이드")
+                                .font(.system(size: 14, weight: .semibold))
+                                .foregroundStyle(.white)
+
+                            HStack(spacing: 8) {
+                                crossfadeButton("끄기", seconds: 0)
+                                crossfadeButton("3초", seconds: 3)
+                                crossfadeButton("5초", seconds: 5)
+                            }
+                        }
                     }
 
                     // 3. Optional Advanced Sound / EQ (Off by default for pure native audio & speed)
@@ -183,15 +198,22 @@ struct SettingsSheet: View {
                             KlangHaptics.light()
                             URLCache.shared.removeAllCachedResponses()
                             ArtworkMemoryCache.shared.clear()
+                            AudioCacheManager.shared.clearAll()
                             Task {
                                 await StreamResolver.shared.clearStreamCache()
                             }
-                            ToastManager.shared.show("임시 캐시를 정리했습니다", icon: "sparkles")
+                            ToastManager.shared.show("오디오 · 이미지 캐시를 정리했습니다", icon: "sparkles")
                         } label: {
                             HStack {
-                                Text("이미지 · 스트림 캐시 정리")
-                                    .font(.system(size: 14, weight: .semibold))
-                                    .foregroundStyle(.white)
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text("자동 오디오 · 이미지 캐시 정리")
+                                        .font(.system(size: 14, weight: .semibold))
+                                        .foregroundStyle(.white)
+                                    Text("자동 캐시 \(audioCache.cachedCount)곡 · \(audioCache.formattedCacheSize)")
+                                        .font(.system(size: 12, weight: .medium))
+                                        .foregroundStyle(KlangTheme.textSecondary)
+                                        .monospacedDigit()
+                                }
                                 Spacer()
                                 Image(systemName: "trash")
                                     .font(.system(size: 13, weight: .semibold))
@@ -277,6 +299,25 @@ struct SettingsSheet: View {
         return Button {
             KlangHaptics.selection()
             player.lyricFontScale = scale
+        } label: {
+            Text(label)
+                .font(.system(size: 13, weight: .bold))
+                .foregroundStyle(active ? .white : KlangTheme.textSecondary)
+                .frame(maxWidth: .infinity)
+                .padding(.vertical, 9)
+                .background(
+                    RoundedRectangle(cornerRadius: 10, style: .continuous)
+                        .fill(active ? KlangTheme.accent : KlangTheme.surfaceLight)
+                )
+        }
+        .buttonStyle(.plain)
+    }
+
+    private func crossfadeButton(_ label: String, seconds: Double) -> some View {
+        let active = abs(player.crossfadeSeconds - seconds) < 0.5
+        return Button {
+            KlangHaptics.selection()
+            player.crossfadeSeconds = seconds
         } label: {
             Text(label)
                 .font(.system(size: 13, weight: .bold))

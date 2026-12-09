@@ -7,9 +7,11 @@ import SwiftUI
 struct ContentView: View {
     @StateObject private var library = LibraryStore()
     @StateObject private var player = AudioPlayerManager()
+    @ObservedObject private var net = NetworkMonitor.shared
 
     @State private var selectedTab: Int = 0
     @State private var homeReselectTrigger: Int = 0
+    @State private var searchFocusTrigger: Int = 0
     @State private var libraryReselectTrigger: Int = 0
     @State private var showNowPlaying: Bool = false
     @State private var showSettings: Bool = false
@@ -27,7 +29,7 @@ struct ContentView: View {
             .opacity(selectedTab == 0 ? 1 : 0)
             .allowsHitTesting(selectedTab == 0)
 
-            SearchView(player: player, library: library)
+            SearchView(player: player, library: library, focusTrigger: searchFocusTrigger)
                 .opacity(selectedTab == 1 ? 1 : 0)
                 .allowsHitTesting(selectedTab == 1)
 
@@ -61,6 +63,23 @@ struct ContentView: View {
     private var bottomDock: some View {
         VStack(spacing: 8) {
             ToastOverlayView()
+
+            if !net.isConnected {
+                HStack(spacing: 6) {
+                    Image(systemName: "wifi.slash")
+                        .font(.system(size: 11, weight: .bold))
+                    Text("오프라인 상태 · 저장된 곡만 재생 가능")
+                        .font(.system(size: 12, weight: .semibold))
+                }
+                .foregroundStyle(.white.opacity(0.92))
+                .padding(.horizontal, 14)
+                .padding(.vertical, 6)
+                .background(
+                    Capsule()
+                        .fill(Color(red: 0.72, green: 0.24, blue: 0.28).opacity(0.92))
+                )
+                .transition(.move(edge: .bottom).combined(with: .opacity))
+            }
 
             if player.currentTrack != nil {
                 MiniPlayerBar(player: player) {
@@ -96,9 +115,11 @@ struct ContentView: View {
             KlangHaptics.selection()
             if selectedTab == index {
                 if index == 0 { homeReselectTrigger += 1 }
+                if index == 1 { searchFocusTrigger += 1 }
                 if index == 2 { libraryReselectTrigger += 1 }
             } else {
                 selectedTab = index
+                if index == 1 { searchFocusTrigger += 1 }
             }
         } label: {
             VStack(spacing: 4) {

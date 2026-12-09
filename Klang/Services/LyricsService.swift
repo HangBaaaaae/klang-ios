@@ -1,6 +1,6 @@
 import Foundation
 
-struct LyricCandidate: Identifiable, Hashable {
+struct LyricCandidate: Identifiable, Codable, Hashable {
     let id: String
     let title: String
     let artist: String
@@ -81,12 +81,22 @@ private struct LyricsPlusResponse: Decodable {
         let artist: String?
         let totalDuration: String?
     }
+    struct Syllable: Decodable {
+        let time: Double?
+        let duration: Double?
+        let text: String?
+    }
     struct Line: Decodable {
         let time: Double?
         let text: String?
+        let syllabus: [Syllable]?
     }
     let metadata: Metadata?
     let lyrics: [Line]?
+}
+
+private struct SponsorBlockSegment: Decodable {
+    let segment: [Double]?
 }
 
 /// Korean-first Multi-Source Synced Lyrics Engine:
@@ -100,12 +110,40 @@ actor LyricsService {
     private var candidateCache: [String: [LyricCandidate]] = [:]
     private var translationCache: [String: [String]] = [:]
 
+    private static var lyricsDiskFolder: URL {
+        let caches = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first!
+        let dir = caches.appendingPathComponent("KlangLyricsCache", isDirectory: true)
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        return dir
+    }
+
+    private func diskCandidatesURL(for videoId: String) -> URL {
+        let safe = videoId.replacingOccurrences(of: "/", with: "_")
+        return Self.lyricsDiskFolder.appendingPathComponent("lyr_\(safe).json")
+    }
+
+    private func diskTranslationURL(for candidateId: String) -> URL {
+        let safe = Data(candidateId.utf8).base64EncodedString()
+            .replacingOccurrences(of: "/", with: "_")
+            .replacingOccurrences(of: "+", with: "-")
+            .prefix(48)
+        return Self.lyricsDiskFolder.appendingPathComponent("tr_\(safe).json")
+    }
+
     func fetchCandidates(for track: Track, customQuery: String? = nil) async -> [LyricCandidate] {
         let trimmedCustom = customQuery?.trimmingCharacters(in: .whitespacesAndNewlines)
         let isManual = (trimmedCustom != nil && !(trimmedCustom?.isEmpty ?? true))
         let cacheKey = isManual ? "q:\(trimmedCustom!.lowercased())" : "v:\(track.videoId)"
         if let cached = candidateCache[cacheKey], !cached.isEmpty {
             return cached
+        }
+        // Offline-first 0ms disk lyrics cache! Works seamlessly in Airplane Mode & subways!
+        if !isManual,
+           let data = try? Data(contentsOf: diskCandidatesURL(for: track.videoId)),
+           let diskList = try? JSONDecoder().decode([LyricCandidate].self, from: data),
+           !diskList.isEmpty {
+            candidateCache[cacheKey] = diskList
+            return diskList
         }
 
         let cleanTitle = Self.normalizeTitle(track.title)
@@ -163,13 +201,33 @@ actor LyricsService {
         )
         if !ranked.isEmpty {
             candidateCache[cacheKey] = ranked
+            if !isManual, let data = try? JSONEncoder().encode(ranked) {
+                try? data.write(to: diskCandidatesURL(for: track.videoId), options: .atomic)
+            }
         }
         return ranked
+    }
+
+    /// Saves a manually selected lyric candidate to disk for this track so offline replay remembers it!
+    func persistSelectedCandidate(_ candidate: LyricCandidate, for videoId: String) {
+        var existing = candidateCache["v:\(videoId)"] ?? []
+        existing.removeAll { $0.id == candidate.id }
+        existing.insert(candidate, at: 0)
+        candidateCache["v:\(videoId)"] = existing
+        if let data = try? JSONEncoder().encode(existing) {
+            try? data.write(to: diskCandidatesURL(for: videoId), options: .atomic)
+        }
     }
 
     func translateLinesToKorean(candidateId: String, lines: [String]) async -> [String] {
         if let cached = translationCache[candidateId], cached.count == lines.count {
             return cached
+        }
+        if let data = try? Data(contentsOf: diskTranslationURL(for: candidateId)),
+           let diskTr = try? JSONDecoder().decode([String].self, from: data),
+           diskTr.count == lines.count {
+            translationCache[candidateId] = diskTr
+            return diskTr
         }
         guard !lines.isEmpty else { return [] }
 
@@ -192,7 +250,42 @@ actor LyricsService {
             idx = end
         }
         translationCache[candidateId] = translated
+        if let data = try? JSONEncoder().encode(translated) {
+            try? data.write(to: diskTranslationURL(for: candidateId), options: .atomic)
+        }
         return translated
+    }
+
+    /// Queries SponsorBlock `music_offtopic` to detect leading MV intros/dialogue (e.g. 2s-60s)
+    /// so studio synced lyrics align automatically onto Music Videos without manual offset!
+    func fetchSponsorBlockIntroOffset(videoId: String) async -> Double {
+        guard videoId.count == 11,
+              var comps = URLComponents(string: "https://sponsor.ajay.app/api/skipSegments") else { return 0 }
+        comps.queryItems = [
+            URLQueryItem(name: "videoID", value: videoId),
+            URLQueryItem(name: "category", value: "music_offtopic"),
+        ]
+        guard let url = comps.url else { return 0 }
+        var req = URLRequest(url: url)
+        req.timeoutInterval = 2.5
+        req.setValue("Klang-iOS/2.2", forHTTPHeaderField: "User-Agent")
+
+        guard let (data, resp) = try? await URLSession.shared.data(for: req),
+              let http = resp as? HTTPURLResponse, http.statusCode == 200,
+              let segments = try? JSONDecoder().decode([SponsorBlockSegment].self, from: data) else {
+            return 0
+        }
+
+        // Find a leading non-music intro segment starting near 0s (<= 3.0s) lasting 2.0s..60.0s
+        for seg in segments {
+            guard let bounds = seg.segment, bounds.count == 2 else { continue }
+            let start = bounds[0]
+            let end = bounds[1]
+            if start <= 3.0 && end >= 2.0 && end <= 60.0 {
+                return end
+            }
+        }
+        return 0
     }
 
     // MARK: - Provider 0: iTunes US Official Metadata Bridge
@@ -289,7 +382,12 @@ actor LyricsService {
             guard let ms = item.time, let txt = item.text?.trimmingCharacters(in: .whitespacesAndNewlines), !txt.isEmpty else {
                 return nil
             }
-            return LyricLine(timeSeconds: max(0, ms / 1000.0), text: txt)
+            let words: [LyricWord] = (item.syllabus ?? []).compactMap { syl in
+                guard let st = syl.time, let wtxt = syl.text, !wtxt.isEmpty else { return nil }
+                let dur = max(0.04, (syl.duration ?? 200.0) / 1000.0)
+                return LyricWord(timeSeconds: max(0, st / 1000.0), durationSeconds: dur, text: wtxt)
+            }
+            return LyricLine(timeSeconds: max(0, ms / 1000.0), text: txt, words: words)
         }.sorted { $0.timeSeconds < $1.timeSeconds }
 
         guard lines.count >= 4 else { return [] }

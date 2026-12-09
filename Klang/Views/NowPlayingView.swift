@@ -17,6 +17,10 @@ struct NowPlayingView: View {
     @State private var mode: Int = 0 // 0: 커버, 1: 가사, 2: 재생 목록
     @State private var showSyncAdjuster: Bool = false
     @State private var showLyricsPicker: Bool = false
+    @State private var showLyricShare: Bool = false
+    @State private var showArtistSheet: Bool = false
+    @State private var userPausedAutoScroll: Bool = false
+    @State private var autoScrollResumeTask: Task<Void, Never>?
     @State private var actionTrack: Track?
     @State private var isScrubbing: Bool = false
     @State private var scrubTime: Double = 0
@@ -96,6 +100,32 @@ struct NowPlayingView: View {
                 .presentationDetents([.fraction(0.76), .large])
                 .presentationDragIndicator(.visible)
         }
+        .sheet(isPresented: $showLyricShare) {
+            if let track = player.currentTrack {
+                let rawLines: [String] = {
+                    if let lyr = player.selectedLyrics, lyr.isSynced {
+                        return lyr.syncedLines.map(\.text)
+                    }
+                    return (player.selectedLyrics?.plainText ?? "")
+                        .components(separatedBy: .newlines)
+                        .map { $0.trimmingCharacters(in: .whitespaces) }
+                        .filter { !$0.isEmpty }
+                }()
+                let activeIdx = player.selectedLyrics.flatMap {
+                    $0.isSynced ? activeLyricIndex(lines: $0.syncedLines, time: player.effectiveLyricTime) : nil
+                }
+                LyricShareSheet(track: track, lines: rawLines, initialActiveIndex: activeIdx)
+                    .presentationDetents([.fraction(0.88), .large])
+                    .presentationDragIndicator(.visible)
+            }
+        }
+        .sheet(isPresented: $showArtistSheet) {
+            if let track = player.currentTrack {
+                NavigationStack {
+                    ArtistDetailView(artistName: track.artist, player: player, library: library, showsCloseButton: true)
+                }
+            }
+        }
         .sheet(item: $actionTrack) { track in
             TrackActionSheet(track: track, player: player, library: library)
                 .presentationDetents([.fraction(0.56), .medium])
@@ -161,14 +191,33 @@ struct NowPlayingView: View {
 
                     Spacer()
 
-                    if let timerText = player.sleepTimerBadgeText {
-                        Label(timerText, systemImage: "moon.zzz")
-                            .font(.system(size: 11, weight: .bold))
-                            .foregroundStyle(KlangTheme.accent)
-                            .monospacedDigit()
-                            .padding(.horizontal, 10)
-                            .padding(.vertical, 4)
-                            .background(Capsule().fill(KlangTheme.accent.opacity(0.16)))
+                    HStack(spacing: 6) {
+                        if abs(player.playbackRate - 1.0) > 0.01 {
+                            Button {
+                                KlangHaptics.selection()
+                                player.setPlaybackRate(1.0)
+                                ToastManager.shared.show("재생 속도를 1.0x로 되돌렸습니다", icon: "gauge.with.needle")
+                            } label: {
+                                Label(String(format: "%.2gx", player.playbackRate), systemImage: "gauge.with.needle")
+                                    .font(.system(size: 11, weight: .bold))
+                                    .foregroundStyle(KlangTheme.accent)
+                                    .monospacedDigit()
+                                    .padding(.horizontal, 10)
+                                    .padding(.vertical, 4)
+                                    .background(Capsule().fill(KlangTheme.accent.opacity(0.16)))
+                            }
+                            .buttonStyle(.plain)
+                        }
+
+                        if let timerText = player.sleepTimerBadgeText {
+                            Label(timerText, systemImage: "moon.zzz")
+                                .font(.system(size: 11, weight: .bold))
+                                .foregroundStyle(KlangTheme.accent)
+                                .monospacedDigit()
+                                .padding(.horizontal, 10)
+                                .padding(.vertical, 4)
+                                .background(Capsule().fill(KlangTheme.accent.opacity(0.16)))
+                        }
                     }
 
                     Spacer()
@@ -180,7 +229,7 @@ struct NowPlayingView: View {
 
                 Spacer(minLength: 8)
 
-                // Large Album Artwork (Swipe Left/Right = Next/Prev, Swipe Down = Dismiss)
+                // Large Album Artwork (Swipe Left/Right = Next/Prev)
                 if let track = player.currentTrack {
                     ArtworkImage(url: track.highResArtworkURL, size: max(200, artSize), cornerRadius: 20)
                         .shadow(color: .black.opacity(0.55), radius: 28, y: 12)
@@ -190,21 +239,12 @@ struct NowPlayingView: View {
                         .gesture(
                             DragGesture(minimumDistance: 20)
                                 .onChanged { val in
-                                    if abs(val.translation.height) > abs(val.translation.width) && val.translation.height > 0 {
-                                        dismissDragY = val.translation.height * 0.65
-                                    } else {
+                                    if abs(val.translation.width) > abs(val.translation.height) {
                                         artworkDragOffset = val.translation.width * 0.35
                                     }
                                 }
                                 .onEnded { val in
-                                    if dismissDragY > 90 {
-                                        KlangHaptics.light()
-                                        dismiss()
-                                        dismissDragY = 0
-                                        return
-                                    }
                                     withAnimation(.spring(response: 0.28, dampingFraction: 0.8)) {
-                                        dismissDragY = 0
                                         artworkDragOffset = 0
                                     }
                                     if val.translation.width < -60 {
@@ -288,10 +328,21 @@ struct NowPlayingView: View {
                                 .font(.system(size: 21, weight: .heavy))
                                 .foregroundStyle(.white)
                                 .lineLimit(1)
-                            Text(track.artist)
-                                .font(.system(size: 15, weight: .medium))
-                                .foregroundStyle(KlangTheme.textSecondary)
-                                .lineLimit(1)
+                            Button {
+                                KlangHaptics.light()
+                                showArtistSheet = true
+                            } label: {
+                                HStack(spacing: 4) {
+                                    Text(track.artist)
+                                        .font(.system(size: 15, weight: .medium))
+                                        .foregroundStyle(KlangTheme.textSecondary)
+                                        .lineLimit(1)
+                                    Image(systemName: "chevron.right")
+                                        .font(.system(size: 10, weight: .bold))
+                                        .foregroundStyle(KlangTheme.textMuted)
+                                }
+                            }
+                            .buttonStyle(.plain)
                         }
                         Spacer(minLength: 8)
                         Button {
@@ -421,9 +472,53 @@ struct NowPlayingView: View {
                 }
                 .padding(.horizontal, 26)
                 .padding(.top, 12)
-                .padding(.bottom, 8)
+                .padding(.bottom, 6)
+
+                // Subtle 1-Line "Next Up" Preview (Tap to open Queue!)
+                if let next = player.upcomingTrack {
+                    Button {
+                        KlangHaptics.selection()
+                        withAnimation(.easeInOut(duration: 0.2)) {
+                            mode = 2
+                        }
+                    } label: {
+                        HStack(spacing: 5) {
+                            Text("다음 곡")
+                                .font(.system(size: 11, weight: .bold))
+                                .foregroundStyle(KlangTheme.textMuted)
+                            Text("\(next.title) · \(next.artist)")
+                                .font(.system(size: 11.5, weight: .medium))
+                                .foregroundStyle(Color.white.opacity(0.55))
+                                .lineLimit(1)
+                        }
+                        .padding(.horizontal, 26)
+                        .padding(.vertical, 4)
+                    }
+                    .buttonStyle(.plain)
+                }
             }
             .frame(width: geo.size.width, height: geo.size.height)
+            .contentShape(Rectangle())
+            // Full-screen swipe-down to dismiss anywhere in Cover Mode!
+            .simultaneousGesture(
+                DragGesture(minimumDistance: 28)
+                    .onChanged { val in
+                        guard val.translation.height > 14,
+                              val.translation.height > abs(val.translation.width) * 1.4 else { return }
+                        dismissDragY = val.translation.height * 0.65
+                    }
+                    .onEnded { _ in
+                        if dismissDragY > 95 {
+                            KlangHaptics.light()
+                            dismiss()
+                            dismissDragY = 0
+                        } else {
+                            withAnimation(.spring(response: 0.28, dampingFraction: 0.82)) {
+                                dismissDragY = 0
+                            }
+                        }
+                    }
+            )
         }
     }
 
@@ -434,18 +529,29 @@ struct NowPlayingView: View {
         return VStack(spacing: 0) {
             if let track = player.currentTrack {
                 HStack(spacing: 10) {
-                    ArtworkImage(url: track.highResArtworkURL, size: 40, cornerRadius: 8)
-                    VStack(alignment: .leading, spacing: 1) {
-                        Text(track.title)
-                            .font(.system(size: 15, weight: .bold))
-                            .foregroundStyle(.white)
-                            .lineLimit(1)
-                        Text(track.artist)
-                            .font(.system(size: 12, weight: .medium))
-                            .foregroundStyle(KlangTheme.textSecondary)
-                            .lineLimit(1)
+                    Button {
+                        KlangHaptics.selection()
+                        withAnimation(.easeInOut(duration: 0.2)) {
+                            mode = 0
+                        }
+                    } label: {
+                        HStack(spacing: 10) {
+                            ArtworkImage(url: track.highResArtworkURL, size: 40, cornerRadius: 8)
+                            VStack(alignment: .leading, spacing: 1) {
+                                Text(track.title)
+                                    .font(.system(size: 15, weight: .bold))
+                                    .foregroundStyle(.white)
+                                    .lineLimit(1)
+                                Text(track.artist)
+                                    .font(.system(size: 12, weight: .medium))
+                                    .foregroundStyle(KlangTheme.textSecondary)
+                                    .lineLimit(1)
+                            }
+                            Spacer(minLength: 4)
+                        }
+                        .contentShape(Rectangle())
                     }
-                    Spacer()
+                    .buttonStyle(.plain)
                     moreMenu
                 }
                 .padding(.horizontal, 20)
@@ -459,53 +565,109 @@ struct NowPlayingView: View {
                     ProgressView().tint(.white)
                     Spacer()
                 } else if let lyr = player.selectedLyrics, lyr.isSynced {
-                    let effectiveTime = player.currentTime + player.lyricsOffsetSeconds
+                    let effectiveTime = player.effectiveLyricTime
                     let activeIdx = activeLyricIndex(lines: lyr.syncedLines, time: effectiveTime)
                     ScrollViewReader { proxy in
-                        ScrollView(showsIndicators: false) {
-                            LazyVStack(alignment: .leading, spacing: 22) {
-                                Spacer(minLength: 36)
-                                ForEach(Array(lyr.syncedLines.enumerated()), id: \.element.id) { idx, line in
-                                    let isCurrent = idx == activeIdx
-                                    Button {
-                                        KlangHaptics.selection()
-                                        player.seek(to: max(0, line.timeSeconds - player.lyricsOffsetSeconds))
-                                    } label: {
-                                        VStack(alignment: .leading, spacing: 5) {
-                                            Text(line.text)
-                                                .font(.system(size: (isCurrent ? 25 : 19) * scale, weight: isCurrent ? .heavy : .bold))
-                                                .foregroundStyle(isCurrent ? .white : Color.white.opacity(0.32))
-                                                .shadow(color: isCurrent ? .white.opacity(0.2) : .clear, radius: 8)
-                                            if player.showLyricsTranslation,
-                                               idx < player.translatedLines.count,
-                                               !player.translatedLines[idx].isEmpty {
-                                                Text(player.translatedLines[idx])
-                                                    .font(.system(size: (isCurrent ? 15 : 13) * scale, weight: .semibold))
-                                                    .foregroundStyle(isCurrent ? KlangTheme.accent.opacity(0.95) : Color.white.opacity(0.26))
+                        ZStack(alignment: .bottom) {
+                            ScrollView(showsIndicators: false) {
+                                LazyVStack(alignment: .leading, spacing: 22) {
+                                    Spacer(minLength: 36)
+                                    ForEach(Array(lyr.syncedLines.enumerated()), id: \.element.id) { idx, line in
+                                        let isCurrent = idx == activeIdx
+                                        let fontSize = (isCurrent ? 25.0 : 19.0) * scale
+                                        Button {
+                                            KlangHaptics.selection()
+                                            resumeLyricsAutoScroll()
+                                            player.seek(to: max(0, line.timeSeconds - player.lyricsOffsetSeconds + player.autoIntroOffsetSeconds))
+                                        } label: {
+                                            VStack(alignment: .leading, spacing: 5) {
+                                                if isCurrent && line.hasSyllableTimings {
+                                                    Text(syllableKaraokeText(line: line, time: effectiveTime, fontSize: fontSize))
+                                                        .shadow(color: .white.opacity(0.22), radius: 8)
+                                                } else {
+                                                    Text(line.text)
+                                                        .font(.system(size: fontSize, weight: isCurrent ? .heavy : .bold))
+                                                        .foregroundStyle(isCurrent ? .white : Color.white.opacity(0.32))
+                                                        .shadow(color: isCurrent ? .white.opacity(0.2) : .clear, radius: 8)
+                                                }
+                                                if player.showLyricsTranslation,
+                                                   idx < player.translatedLines.count,
+                                                   !player.translatedLines[idx].isEmpty {
+                                                    Text(player.translatedLines[idx])
+                                                        .font(.system(size: (isCurrent ? 15 : 13) * scale, weight: .semibold))
+                                                        .foregroundStyle(isCurrent ? KlangTheme.accent.opacity(0.95) : Color.white.opacity(0.26))
+                                                }
+                                            }
+                                            .frame(maxWidth: .infinity, alignment: .leading)
+                                            .animation(.easeOut(duration: 0.22), value: isCurrent)
+                                        }
+                                        .buttonStyle(.plain)
+                                        .id(idx)
+                                    }
+                                    Spacer(minLength: 90)
+                                }
+                                .padding(.horizontal, 24)
+                            }
+                            // Detect manual vertical drag (pause auto-scroll 5s) OR horizontal swipe (next/prev track!)
+                            .simultaneousGesture(
+                                DragGesture(minimumDistance: 16)
+                                    .onChanged { val in
+                                        if abs(val.translation.height) > abs(val.translation.width) {
+                                            pauseLyricsAutoScrollTemporarily()
+                                        }
+                                    }
+                                    .onEnded { val in
+                                        if abs(val.translation.width) > abs(val.translation.height) * 1.5 {
+                                            if val.translation.width < -65 {
+                                                KlangHaptics.light()
+                                                resumeLyricsAutoScroll()
+                                                player.nextTrack(userInitiated: true)
+                                            } else if val.translation.width > 65 {
+                                                KlangHaptics.light()
+                                                resumeLyricsAutoScroll()
+                                                player.previousTrack()
                                             }
                                         }
-                                        .frame(maxWidth: .infinity, alignment: .leading)
-                                        .animation(.easeOut(duration: 0.22), value: isCurrent)
                                     }
-                                    .buttonStyle(.plain)
-                                    .id(idx)
-                                }
-                                Spacer(minLength: 90)
-                            }
-                            .padding(.horizontal, 24)
-                        }
-                        .onAppear {
-                            if let activeIdx {
-                                DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) {
-                                    proxy.scrollTo(activeIdx, anchor: .center)
+                            )
+                            .onAppear {
+                                resumeLyricsAutoScroll()
+                                if let activeIdx {
+                                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) {
+                                        proxy.scrollTo(activeIdx, anchor: .center)
+                                    }
                                 }
                             }
-                        }
-                        .onChange(of: activeIdx) { newIdx in
-                            if let newIdx {
+                            .onChange(of: activeIdx) { newIdx in
+                                guard !userPausedAutoScroll, let newIdx else { return }
                                 withAnimation(.easeInOut(duration: 0.32)) {
                                     proxy.scrollTo(newIdx, anchor: .center)
                                 }
+                            }
+
+                            if userPausedAutoScroll, let activeIdx {
+                                Button {
+                                    KlangHaptics.selection()
+                                    resumeLyricsAutoScroll()
+                                    withAnimation(.easeInOut(duration: 0.3)) {
+                                        proxy.scrollTo(activeIdx, anchor: .center)
+                                    }
+                                } label: {
+                                    Label("현재 가사로", systemImage: "arrow.uturn.down")
+                                        .font(.system(size: 12, weight: .bold))
+                                        .foregroundStyle(.white)
+                                        .padding(.horizontal, 14)
+                                        .padding(.vertical, 8)
+                                        .background(
+                                            Capsule()
+                                                .fill(KlangTheme.surface.opacity(0.92))
+                                                .overlay(Capsule().stroke(KlangTheme.accent.opacity(0.65), lineWidth: 1))
+                                        )
+                                        .shadow(color: .black.opacity(0.45), radius: 10, y: 4)
+                                }
+                                .buttonStyle(.plain)
+                                .padding(.bottom, 10)
+                                .transition(.move(edge: .bottom).combined(with: .opacity))
                             }
                         }
                     }
@@ -544,33 +706,40 @@ struct NowPlayingView: View {
 
             // Collapsible Inline Real-Time Sync Offset Adjuster Bar
             if showSyncAdjuster {
-                HStack(spacing: 6) {
-                    syncButton("-0.5s") { player.adjustLyricsOffset(by: -0.5) }
-                    syncButton("-0.1s") { player.adjustLyricsOffset(by: -0.1) }
-
-                    Button {
-                        KlangHaptics.medium()
-                        player.resetLyricsOffset()
-                    } label: {
-                        Text(abs(player.lyricsOffsetSeconds) < 0.01 ? "0.0s" : String(format: "%+.1fs", player.lyricsOffsetSeconds))
-                            .font(.system(size: 12, weight: .heavy))
-                            .foregroundStyle(abs(player.lyricsOffsetSeconds) < 0.01 ? .white : KlangTheme.accent)
-                            .monospacedDigit()
-                            .frame(maxWidth: .infinity)
-                            .frame(height: 34)
-                            .background(Capsule().fill(Color.white.opacity(0.10)))
+                VStack(spacing: 4) {
+                    if player.autoIntroOffsetSeconds >= 1.0 {
+                        Text("MV 인트로 \(Int(player.autoIntroOffsetSeconds.rounded()))초 자동 보정 적용됨")
+                            .font(.system(size: 11, weight: .semibold))
+                            .foregroundStyle(Color(red: 0.36, green: 0.86, blue: 0.58))
                     }
-                    .buttonStyle(.plain)
+                    HStack(spacing: 6) {
+                        syncButton("-0.5s") { player.adjustLyricsOffset(by: -0.5) }
+                        syncButton("-0.1s") { player.adjustLyricsOffset(by: -0.1) }
 
-                    syncButton("+0.1s") { player.adjustLyricsOffset(by: 0.1) }
-                    syncButton("+0.5s") { player.adjustLyricsOffset(by: 0.5) }
+                        Button {
+                            KlangHaptics.medium()
+                            player.resetLyricsOffset()
+                        } label: {
+                            Text(abs(player.lyricsOffsetSeconds) < 0.01 ? "0.0s" : String(format: "%+.1fs", player.lyricsOffsetSeconds))
+                                .font(.system(size: 12, weight: .heavy))
+                                .foregroundStyle(abs(player.lyricsOffsetSeconds) < 0.01 ? .white : KlangTheme.accent)
+                                .monospacedDigit()
+                                .frame(maxWidth: .infinity)
+                                .frame(height: 34)
+                                .background(Capsule().fill(Color.white.opacity(0.10)))
+                        }
+                        .buttonStyle(.plain)
+
+                        syncButton("+0.1s") { player.adjustLyricsOffset(by: 0.1) }
+                        syncButton("+0.5s") { player.adjustLyricsOffset(by: 0.5) }
+                    }
+                    .padding(6)
+                    .background(
+                        Capsule()
+                            .fill(KlangTheme.surface.opacity(0.92))
+                            .overlay(Capsule().stroke(Color.white.opacity(0.14), lineWidth: 0.8))
+                    )
                 }
-                .padding(6)
-                .background(
-                    Capsule()
-                        .fill(KlangTheme.surface.opacity(0.92))
-                        .overlay(Capsule().stroke(Color.white.opacity(0.14), lineWidth: 0.8))
-                )
                 .padding(.horizontal, 20)
                 .padding(.bottom, 8)
                 .transition(.move(edge: .bottom).combined(with: .opacity))
@@ -645,6 +814,20 @@ struct NowPlayingView: View {
                     .background(Capsule().fill(Color.white.opacity(0.12)))
                 }
                 .buttonStyle(.plain)
+
+                if let lyr = player.selectedLyrics, !lyr.isEmpty {
+                    Button {
+                        KlangHaptics.light()
+                        showLyricShare = true
+                    } label: {
+                        Image(systemName: "square.and.arrow.up")
+                            .font(.system(size: 13, weight: .bold))
+                            .foregroundStyle(.white)
+                            .frame(width: 34, height: 34)
+                            .background(Circle().fill(Color.white.opacity(0.12)))
+                    }
+                    .buttonStyle(.plain)
+                }
 
                 Spacer(minLength: 6)
 
@@ -721,37 +904,48 @@ struct NowPlayingView: View {
                 .padding(.bottom, 10)
             }
 
-            List {
-                ForEach(Array(player.queue.enumerated()), id: \.element.videoId) { idx, track in
-                    TrackRow(
-                        track: track,
-                        isCurrent: idx == player.currentIndex,
-                        isPlaying: player.isPlaying,
-                        isLiked: library.isLiked(track),
-                        playlists: library.playlists,
-                        showDivider: idx < player.queue.count - 1,
-                        onTap: { player.playAt(index: idx) },
-                        onPlayNext: { player.playNext(track) },
-                        onAddToQueue: { player.appendToQueue(track) },
-                        onToggleLike: { library.toggleLike(track) },
-                        onAddToPlaylist: { pid in library.addTrack(track, toPlaylist: pid) },
-                        onMore: { actionTrack = track }
-                    )
-                    .listRowInsets(EdgeInsets())
-                    .listRowBackground(Color.clear)
-                    .listRowSeparator(.hidden)
-                }
-                .onDelete { offsets in
-                    for idx in offsets.sorted(by: >) {
-                        player.removeFromQueue(at: idx)
+            ScrollViewReader { queueProxy in
+                List {
+                    ForEach(Array(player.queue.enumerated()), id: \.element.videoId) { idx, track in
+                        TrackRow(
+                            track: track,
+                            isCurrent: idx == player.currentIndex,
+                            isPlaying: player.isPlaying,
+                            isLiked: library.isLiked(track),
+                            playlists: library.playlists,
+                            showDivider: idx < player.queue.count - 1,
+                            enableQuickSwipe: false,
+                            onTap: { player.playAt(index: idx) },
+                            onPlayNext: { player.playNext(track) },
+                            onAddToQueue: { player.appendToQueue(track) },
+                            onToggleLike: { library.toggleLike(track) },
+                            onAddToPlaylist: { pid in library.addTrack(track, toPlaylist: pid) },
+                            onMore: { actionTrack = track }
+                        )
+                        .id(idx)
+                        .listRowInsets(EdgeInsets())
+                        .listRowBackground(Color.clear)
+                        .listRowSeparator(.hidden)
+                    }
+                    .onDelete { offsets in
+                        for idx in offsets.sorted(by: >) {
+                            player.removeFromQueue(at: idx)
+                        }
+                    }
+                    .onMove { source, destination in
+                        player.moveQueueItems(from: source, to: destination)
                     }
                 }
-                .onMove { source, destination in
-                    player.moveQueueItems(from: source, to: destination)
+                .listStyle(.plain)
+                .scrollContentBackground(.hidden)
+                .onAppear {
+                    if player.currentIndex >= 0 && player.currentIndex < player.queue.count {
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) {
+                            queueProxy.scrollTo(player.currentIndex, anchor: .center)
+                        }
+                    }
                 }
             }
-            .listStyle(.plain)
-            .scrollContentBackground(.hidden)
         }
     }
 
@@ -836,6 +1030,52 @@ struct NowPlayingView: View {
                 .foregroundStyle(.white.opacity(0.85))
                 .frame(width: 34, height: 34)
                 .background(Circle().fill(Color.white.opacity(0.12)))
+        }
+    }
+
+    /// Renders Apple Music style syllable-by-syllable karaoke illumination without layout reflow.
+    private func syllableKaraokeText(line: LyricLine, time: Double, fontSize: CGFloat) -> AttributedString {
+        var result = AttributedString()
+        let baseFont = Font.system(size: fontSize, weight: .heavy)
+        for word in line.words {
+            var seg = AttributedString(word.text)
+            seg.font = baseFont
+            if time >= word.endSeconds {
+                seg.foregroundColor = Color.white
+            } else if time >= word.timeSeconds {
+                let progress = min(1.0, max(0.0, (time - word.timeSeconds) / max(0.05, word.durationSeconds)))
+                seg.foregroundColor = Color.white.opacity(0.52 + 0.48 * progress)
+            } else {
+                seg.foregroundColor = Color.white.opacity(0.36)
+            }
+            result.append(seg)
+        }
+        return result
+    }
+
+    private func pauseLyricsAutoScrollTemporarily() {
+        autoScrollResumeTask?.cancel()
+        if !userPausedAutoScroll {
+            withAnimation(.easeOut(duration: 0.18)) {
+                userPausedAutoScroll = true
+            }
+        }
+        autoScrollResumeTask = Task {
+            try? await Task.sleep(nanoseconds: 5_000_000_000)
+            guard !Task.isCancelled else { return }
+            withAnimation(.easeOut(duration: 0.22)) {
+                userPausedAutoScroll = false
+            }
+        }
+    }
+
+    private func resumeLyricsAutoScroll() {
+        autoScrollResumeTask?.cancel()
+        autoScrollResumeTask = nil
+        if userPausedAutoScroll {
+            withAnimation(.easeOut(duration: 0.18)) {
+                userPausedAutoScroll = false
+            }
         }
     }
 

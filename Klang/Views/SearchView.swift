@@ -3,7 +3,9 @@ import SwiftUI
 struct SearchView: View {
     @ObservedObject var player: AudioPlayerManager
     @ObservedObject var library: LibraryStore
+    let focusTrigger: Int
 
+    @FocusState private var isSearchFocused: Bool
     @State private var query: String = ""
     @State private var filterMode: SearchFilterMode = .official
     @State private var suggestions: [String] = []
@@ -17,6 +19,28 @@ struct SearchView: View {
 
     private let quickDiscoveryTags = ["아이유", "에스파", "데이식스", "로제", "지드래곤", "아일릿", "QWER", "뉴진스"]
 
+    private var topMatchedArtist: (name: String, artworkURL: URL?)? {
+        guard !results.isEmpty else { return nil }
+        let q = query.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !q.isEmpty else { return nil }
+        // Find the dominant artist across the top 5 results
+        var counts: [String: Int] = [:]
+        var thumbMap: [String: URL?] = [:]
+        for t in results.prefix(6) {
+            let a = t.artist.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !a.isEmpty, a != "YouTube Music" else { continue }
+            counts[a, default: 0] += 1
+            if thumbMap[a] == nil { thumbMap[a] = t.highResArtworkURL }
+        }
+        if let best = counts.max(by: { $0.value < $1.value }) {
+            let matchesQuery = best.key.lowercased().contains(q) || q.contains(best.key.lowercased())
+            if best.value >= 2 || matchesQuery {
+                return (best.key, thumbMap[best.key] ?? nil)
+            }
+        }
+        return nil
+    }
+
     var body: some View {
         NavigationStack {
             VStack(alignment: .leading, spacing: 0) {
@@ -27,61 +51,77 @@ struct SearchView: View {
                     .padding(.top, 8)
                     .padding(.bottom, 10)
 
-                // Sleek Frosted Glass Search Bar
-                HStack(spacing: 9) {
-                    Image(systemName: "magnifyingglass")
-                        .font(.system(size: 15, weight: .semibold))
-                        .foregroundStyle(KlangTheme.textSecondary)
+                // Sleek Frosted Glass Search Bar + Cancel button when focused
+                HStack(spacing: 10) {
+                    HStack(spacing: 9) {
+                        Image(systemName: "magnifyingglass")
+                            .font(.system(size: 15, weight: .semibold))
+                            .foregroundStyle(KlangTheme.textSecondary)
 
-                    TextField("곡, 아티스트, 앨범 검색", text: $query)
-                        .font(.system(size: 15, weight: .medium))
-                        .foregroundStyle(.white)
-                        .submitLabel(.search)
-                        .autocorrectionDisabled()
-                        .onSubmit {
-                            triggerSearch(query)
-                        }
-                        .onChange(of: query) { newVal in
-                            suggestTask?.cancel()
-                            let trimmed = newVal.trimmingCharacters(in: .whitespacesAndNewlines)
-                            if trimmed.isEmpty {
+                        TextField("곡, 아티스트, 앨범 검색", text: $query)
+                            .font(.system(size: 15, weight: .medium))
+                            .foregroundStyle(.white)
+                            .focused($isSearchFocused)
+                            .submitLabel(.search)
+                            .autocorrectionDisabled()
+                            .onSubmit {
+                                triggerSearch(query)
+                            }
+                            .onChange(of: query) { newVal in
+                                suggestTask?.cancel()
+                                let trimmed = newVal.trimmingCharacters(in: .whitespacesAndNewlines)
+                                if trimmed.isEmpty {
+                                    suggestions = []
+                                    return
+                                }
+                                suggestTask = Task {
+                                    try? await Task.sleep(nanoseconds: 200_000_000)
+                                    guard !Task.isCancelled else { return }
+                                    let s = await InnertubeService.shared.searchSuggestions(query: trimmed)
+                                    guard !Task.isCancelled else { return }
+                                    suggestions = s
+                                }
+                            }
+
+                        if !query.isEmpty {
+                            Button {
+                                searchTask?.cancel()
+                                query = ""
                                 suggestions = []
-                                return
+                                results = []
+                                errorMsg = nil
+                                isSearching = false
+                            } label: {
+                                Image(systemName: "xmark.circle.fill")
+                                    .foregroundStyle(KlangTheme.textMuted)
                             }
-                            suggestTask = Task {
-                                try? await Task.sleep(nanoseconds: 220_000_000)
-                                guard !Task.isCancelled else { return }
-                                let s = await InnertubeService.shared.searchSuggestions(query: trimmed)
-                                guard !Task.isCancelled else { return }
-                                suggestions = s
-                            }
+                            .buttonStyle(.plain)
                         }
+                    }
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 12)
+                    .background(
+                        RoundedRectangle(cornerRadius: 13, style: .continuous)
+                            .fill(KlangTheme.surfaceLight)
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 13, style: .continuous)
+                                    .stroke(KlangTheme.hairline, lineWidth: 0.7)
+                            )
+                    )
 
-                    if !query.isEmpty {
-                        Button {
-                            searchTask?.cancel()
-                            query = ""
+                    if isSearchFocused {
+                        Button("취소") {
+                            isSearchFocused = false
                             suggestions = []
-                            results = []
-                            errorMsg = nil
-                            isSearching = false
-                        } label: {
-                            Image(systemName: "xmark.circle.fill")
-                                .foregroundStyle(KlangTheme.textMuted)
+                            dismissKeyboard()
                         }
+                        .font(.system(size: 14, weight: .semibold))
+                        .foregroundStyle(KlangTheme.textSecondary)
                         .buttonStyle(.plain)
+                        .transition(.move(edge: .trailing).combined(with: .opacity))
                     }
                 }
-                .padding(.horizontal, 14)
-                .padding(.vertical, 12)
-                .background(
-                    RoundedRectangle(cornerRadius: 13, style: .continuous)
-                        .fill(KlangTheme.surfaceLight)
-                        .overlay(
-                            RoundedRectangle(cornerRadius: 13, style: .continuous)
-                                .stroke(KlangTheme.hairline, lineWidth: 0.7)
-                        )
-                )
+                .animation(.easeOut(duration: 0.18), value: isSearchFocused)
                 .padding(.horizontal, 20)
                 .padding(.bottom, 10)
 
@@ -181,7 +221,8 @@ struct SearchView: View {
 
                 ScrollView {
                     VStack(alignment: .leading, spacing: 0) {
-                        if !suggestions.isEmpty && results.isEmpty {
+                        // Show live autocomplete whenever focused & typing (even when editing an existing query!)
+                        if !suggestions.isEmpty && (results.isEmpty || isSearchFocused) {
                             ForEach(suggestions, id: \.self) { item in
                                 Button {
                                     query = item
@@ -206,16 +247,9 @@ struct SearchView: View {
                                     .padding(.leading, 44)
                                     .padding(.trailing, 16)
                             }
-                        }
-
-                        if isSearching {
-                            HStack {
-                                Spacer()
-                                ProgressView()
-                                    .tint(KlangTheme.accent)
-                                    .padding(.top, 60)
-                                Spacer()
-                            }
+                        } else if isSearching {
+                            TrackRowSkeletonList(count: 7)
+                                .padding(.top, 6)
                         } else if let err = errorMsg {
                             Text(err)
                                 .font(.system(size: 14))
@@ -223,6 +257,44 @@ struct SearchView: View {
                                 .frame(maxWidth: .infinity)
                                 .padding(.top, 60)
                         } else if !results.isEmpty {
+                            // Top Artist Quick-Jump Card!
+                            if let artist = topMatchedArtist {
+                                NavigationLink {
+                                    ArtistDetailView(artistName: artist.name, player: player, library: library)
+                                } label: {
+                                    HStack(spacing: 12) {
+                                        ArtworkImage(url: artist.artworkURL, size: 46, cornerRadius: 23)
+                                        VStack(alignment: .leading, spacing: 2) {
+                                            Text(artist.name)
+                                                .font(.system(size: 15, weight: .bold))
+                                                .foregroundStyle(.white)
+                                                .lineLimit(1)
+                                            Text("아티스트 페이지 · 인기곡 및 앨범 보기")
+                                                .font(.system(size: 12, weight: .medium))
+                                                .foregroundStyle(KlangTheme.textSecondary)
+                                        }
+                                        Spacer()
+                                        Image(systemName: "chevron.right")
+                                            .font(.system(size: 12, weight: .semibold))
+                                            .foregroundStyle(KlangTheme.textMuted)
+                                    }
+                                    .padding(.horizontal, 14)
+                                    .padding(.vertical, 10)
+                                    .background(
+                                        RoundedRectangle(cornerRadius: 14, style: .continuous)
+                                            .fill(KlangTheme.surface)
+                                            .overlay(
+                                                RoundedRectangle(cornerRadius: 14, style: .continuous)
+                                                    .stroke(KlangTheme.hairline, lineWidth: 0.8)
+                                            )
+                                    )
+                                    .padding(.horizontal, 20)
+                                    .padding(.top, 2)
+                                    .padding(.bottom, 10)
+                                }
+                                .buttonStyle(.plain)
+                            }
+
                             LazyVStack(spacing: 0) {
                                 ForEach(Array(results.enumerated()), id: \.element.videoId) { idx, track in
                                     TrackRow(
@@ -300,6 +372,13 @@ struct SearchView: View {
             }
             .background(KlangTheme.canvas.ignoresSafeArea())
             .toolbar(.hidden, for: .navigationBar)
+            .onChange(of: focusTrigger) { _ in
+                if results.isEmpty {
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.08) {
+                        isSearchFocused = true
+                    }
+                }
+            }
             .sheet(item: $actionTrack) { track in
                 TrackActionSheet(track: track, player: player, library: library)
                     .presentationDetents([.fraction(0.56), .medium])

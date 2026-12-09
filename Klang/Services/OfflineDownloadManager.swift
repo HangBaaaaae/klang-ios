@@ -9,6 +9,7 @@ final class OfflineDownloadManager: ObservableObject {
     @Published private(set) var downloadedTracks: [Track] = []
     @Published private(set) var activeDownloads: Set<String> = []
     @Published private(set) var pendingQueue: [Track] = []
+    @Published private(set) var failedQueue: [Track] = []
     @Published private(set) var totalBytes: Int64 = 0
 
     private let maxConcurrent = 2
@@ -26,6 +27,19 @@ final class OfflineDownloadManager: ObservableObject {
         try? FileManager.default.createDirectory(at: folderURL, withIntermediateDirectories: true)
         loadIndex()
         recalcStorage()
+        NetworkMonitor.shared.registerReconnectHandler { [weak self] in
+            self?.retryFailedDownloads()
+        }
+    }
+
+    func retryFailedDownloads() {
+        guard !failedQueue.isEmpty else { return }
+        let toRetry = failedQueue
+        failedQueue.removeAll()
+        for t in toRetry where !isDownloaded(t.videoId) && !isDownloading(t.videoId) {
+            pendingQueue.append(t)
+        }
+        drainQueue()
     }
 
     nonisolated func localFileURL(for videoId: String) -> URL? {
@@ -93,7 +107,13 @@ final class OfflineDownloadManager: ObservableObject {
                     recalcStorage()
                 } catch {
                     await StreamResolver.shared.invalidate(videoId: track.videoId)
-                    ToastManager.shared.show("'\(track.title)' 오프라인 저장 실패", icon: "exclamationmark.triangle.fill")
+                    if !NetworkMonitor.shared.isConnected {
+                        if !failedQueue.contains(where: { $0.videoId == track.videoId }) {
+                            failedQueue.append(track)
+                        }
+                    } else {
+                        ToastManager.shared.show("'\(track.title)' 오프라인 저장 실패", icon: "exclamationmark.triangle.fill")
+                    }
                 }
             }
         }
