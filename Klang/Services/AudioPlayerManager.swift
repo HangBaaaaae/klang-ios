@@ -340,11 +340,14 @@ final class AudioPlayerManager: ObservableObject {
     }
 
     private func startItem(stream: ResolvedAudioStream, rate: Float, attachTap: Bool, bridge: OndaDSPBridge, videoId: String) async {
-        let options: [String: Any]? = stream.userAgent.isEmpty
-            ? nil
-            : [AVURLAssetHTTPUserAgentKey: stream.userAgent]
-        let asset = AVURLAsset(url: stream.url, options: options)
+        var opts: [String: Any] = [AVURLAssetPreferPreciseDurationAndTimingKey: false]
+        if !stream.userAgent.isEmpty {
+            opts[AVURLAssetHTTPUserAgentKey] = stream.userAgent
+        }
+        let asset = AVURLAsset(url: stream.url, options: opts)
         let item = AVPlayerItem(asset: asset)
+        // Start playback ASAP with a lightweight 3s initial buffer instead of waiting for 15s+
+        item.preferredForwardBufferDuration = 3.0
 
         // Prevent AVFoundation from misreporting YouTube fragmented M4A duration as 2x real length
         if let realDur = stream.durationSeconds, realDur > 1 {
@@ -352,12 +355,6 @@ final class AudioPlayerManager: ObservableObject {
         }
         if abs(rate - 1.0) > 0.01 {
             item.audioTimePitchAlgorithm = .timeDomain
-        }
-
-        if attachTap {
-            if let audioTrack = try? await asset.loadTracks(withMediaType: .audio).first {
-                AudioTapProcessor.attach(to: item, track: audioTrack, bridge: bridge)
-            }
         }
 
         guard currentTrack?.videoId == videoId else { return }
@@ -381,15 +378,28 @@ final class AudioPlayerManager: ObservableObject {
                         self.isPlaying = false
                         let detail = item.error?.localizedDescription ?? "알 수 없는 오류"
                         self.errorMessage = "재생 오류: \(detail)"
+                        Task {
+                            await StreamResolver.shared.invalidate(videoId: videoId, resetVisitorToken: true)
+                        }
                     }
                 }
             }
 
+        // Start playback IMMEDIATELY without blocking on remote loadTracks!
         bridge.resetAll()
         player.replaceCurrentItem(with: item)
         player.playImmediately(atRate: rate)
         isPlaying = true
         updateNowPlayingInfo()
+
+        // Attach Klang's 64-bit C99 Studio DSP asynchronously once the audio track header is parsed
+        if attachTap {
+            Task { [weak self] in
+                guard let audioTrack = try? await asset.loadTracks(withMediaType: .audio).first else { return }
+                guard let self, self.currentTrack?.videoId == videoId, self.player.currentItem === item else { return }
+                AudioTapProcessor.attach(to: item, track: audioTrack, bridge: bridge)
+            }
+        }
     }
 
     private func prefetchNextTrack() {

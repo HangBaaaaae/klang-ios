@@ -18,7 +18,7 @@ struct SearchView: View {
                 Text("검색")
                     .font(.system(size: 28, weight: .heavy))
                     .foregroundStyle(.white)
-                    .padding(.horizontal, 16)
+                    .padding(.horizontal, 20)
                     .padding(.top, 8)
                     .padding(.bottom, 10)
 
@@ -75,7 +75,7 @@ struct SearchView: View {
                                 .stroke(KlangTheme.hairline, lineWidth: 0.7)
                         )
                 )
-                .padding(.horizontal, 16)
+                .padding(.horizontal, 20)
                 .padding(.bottom, 12)
 
                 // Recent Search Pills (only when user has searched before)
@@ -101,7 +101,7 @@ struct SearchView: View {
                                 .buttonStyle(.plain)
                             }
                         }
-                        .padding(.horizontal, 16)
+                        .padding(.horizontal, 20)
                         .padding(.bottom, 8)
                     }
                 }
@@ -157,11 +157,13 @@ struct SearchView: View {
                                         isCurrent: player.currentTrack?.videoId == track.videoId,
                                         isPlaying: player.isPlaying,
                                         isLiked: library.isLiked(track),
+                                        playlists: library.playlists,
                                         showDivider: idx < results.count - 1,
                                         onTap: { player.play(track: track, inList: results) },
                                         onPlayNext: { player.playNext(track) },
                                         onAddToQueue: { player.appendToQueue(track) },
-                                        onToggleLike: { library.toggleLike(track) }
+                                        onToggleLike: { library.toggleLike(track) },
+                                        onAddToPlaylist: { pid in library.addTrack(track, toPlaylist: pid) }
                                     )
                                 }
                             }

@@ -59,12 +59,22 @@ jobs:
             build 2>&1 | tee build.log | tail -n 60 \
             || { echo "::group::Compiler Errors"; grep -E "(error:|fatal error:)" build.log | head -n 80; echo "::endgroup::"; exit 1; }
 
-      - name: Package Klang-iOS.ipa
+      - name: Package & Verify Klang-iOS.ipa
         run: |
           set -euo pipefail
           rm -rf Payload Klang-iOS.ipa
           mkdir -p Payload
           cp -R build/Build/Products/Release-iphoneos/Klang.app Payload/
+          python3 - <<'PY'
+          import plistlib, sys
+          with open("Payload/Klang.app/Info.plist", "rb") as f:
+              pl = plistlib.load(f)
+          print("Compiled Info.plist keys:", sorted(pl.keys()))
+          assert "UILaunchScreen" in pl, "CRITICAL: UILaunchScreen missing (would cause iPhone letterbox!)"
+          assert "audio" in pl.get("UIBackgroundModes", []), "CRITICAL: UIBackgroundModes audio missing!"
+          assert pl.get("UIUserInterfaceStyle") == "Dark", "CRITICAL: UIUserInterfaceStyle Dark missing!"
+          print("PLIST_VERIFIED_OK:", pl.get("CFBundleShortVersionString"), "build", pl.get("CFBundleVersion"))
+          PY
           zip -qry Klang-iOS.ipa Payload
           ls -lh Klang-iOS.ipa
 

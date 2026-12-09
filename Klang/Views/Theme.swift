@@ -1,4 +1,5 @@
 import SwiftUI
+import UIKit
 
 enum KlangTheme {
     static let canvas = Color(red: 0.043, green: 0.051, blue: 0.071)       // #0B0D12
@@ -27,5 +28,22 @@ enum KlangTheme {
         case 18..<22: return "저녁의 감성 무드"
         default: return "깊은 밤의 플레이리스트"
         }
+    }
+}
+
+enum KlangHaptics {
+    static func light() {
+        let gen = UIImpactFeedbackGenerator(style: .light)
+        gen.impactOccurred()
+    }
+
+    static func medium() {
+        let gen = UIImpactFeedbackGenerator(style: .medium)
+        gen.impactOccurred()
+    }
+
+    static func selection() {
+        let gen = UISelectionFeedbackGenerator()
+        gen.selectionChanged()
     }
 }

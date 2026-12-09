@@ -49,7 +49,7 @@ struct LibraryView: View {
                         }
                         .buttonStyle(.plain)
                     }
-                    .padding(.horizontal, 16)
+                    .padding(.horizontal, 20)
                     .padding(.top, 8)
 
                     // Playlists Section (Unified YouTube Music + Local)
@@ -57,7 +57,7 @@ struct LibraryView: View {
                         Text("플레이리스트")
                             .font(.system(size: 18, weight: .bold))
                             .foregroundStyle(.white)
-                            .padding(.horizontal, 16)
+                            .padding(.horizontal, 20)
 
                         if library.accountPlaylists.isEmpty && library.playlists.isEmpty {
                             VStack(spacing: 10) {
@@ -219,14 +219,14 @@ struct LibraryView: View {
                     .font(.system(size: 12, weight: .semibold))
                     .foregroundStyle(KlangTheme.textMuted)
             }
-            .padding(.horizontal, 16)
+            .padding(.horizontal, 20)
             .padding(.vertical, 10)
 
             Rectangle()
                 .fill(Color.white.opacity(0.06))
                 .frame(height: 0.5)
-                .padding(.leading, 83)
-                .padding(.trailing, 16)
+                .padding(.leading, 87)
+                .padding(.trailing, 20)
         }
     }
 }
@@ -274,11 +274,13 @@ private struct SimpleTrackCollectionView: View {
                                 isCurrent: player.currentTrack?.videoId == track.videoId,
                                 isPlaying: player.isPlaying,
                                 isLiked: library.isLiked(track),
+                                playlists: library.playlists,
                                 showDivider: idx < tracks.count - 1,
                                 onTap: { player.play(track: track, inList: tracks) },
                                 onPlayNext: { player.playNext(track) },
                                 onAddToQueue: { player.appendToQueue(track) },
-                                onToggleLike: { library.toggleLike(track) }
+                                onToggleLike: { library.toggleLike(track) },
+                                onAddToPlaylist: { pid in library.addTrack(track, toPlaylist: pid) }
                             )
                         }
                     }

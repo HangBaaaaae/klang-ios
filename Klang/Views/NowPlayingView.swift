@@ -1,7 +1,8 @@
 import SwiftUI
 
-/// Immersive full-screen Now Playing & Synced Lyrics view sized strictly for iPhone 17 Pro (402×874 pt).
-/// Uses clipped GeometryReader `.background` so blurred artwork NEVER expands layout width beyond 402 pt.
+/// Immersive full-screen Now Playing & Synced Lyrics view calibrated for iPhone 17 Pro (402×874 pt).
+/// Supports swipe-down to dismiss, horizontal cover swipe for next/prev, Apple Music slim scrubber,
+/// native AirPlay/AirPods route picker, and full-screen synced Korean-translated lyrics.
 struct NowPlayingView: View {
     @ObservedObject var player: AudioPlayerManager
     @ObservedObject var library: LibraryStore
@@ -13,6 +14,7 @@ struct NowPlayingView: View {
     @State private var isScrubbing: Bool = false
     @State private var scrubTime: Double = 0
     @State private var artworkDragOffset: CGFloat = 0
+    @State private var dismissDragY: CGFloat = 0
 
     private let speedChoices: [Float] = [0.75, 1.0, 1.25, 1.5, 2.0]
 
@@ -26,46 +28,61 @@ struct NowPlayingView: View {
                 queueModeLayout
             }
 
-            // Minimalist 3-Icon Bottom Row (Apple Music Style): Lyrics · EQ · Queue
-            HStack(spacing: 64) {
+            // Minimalist 4-Icon Apple Music Bottom Row: Lyrics · EQ · AirPlay · Queue
+            HStack {
+                Spacer()
                 Button {
+                    KlangHaptics.selection()
                     withAnimation(.easeInOut(duration: 0.2)) {
                         mode = (mode == 1) ? 0 : 1
                     }
                 } label: {
                     Image(systemName: mode == 1 ? "quote.bubble.fill" : "quote.bubble")
-                        .font(.system(size: 20, weight: .semibold))
+                        .font(.system(size: 19, weight: .semibold))
                         .foregroundStyle(mode == 1 ? .white : KlangTheme.textSecondary)
                         .frame(width: 44, height: 40)
                 }
                 .buttonStyle(.plain)
 
+                Spacer()
+
                 Button {
+                    KlangHaptics.light()
                     showEQ = true
                 } label: {
                     Image(systemName: "slider.vertical.3")
-                        .font(.system(size: 20, weight: .semibold))
+                        .font(.system(size: 19, weight: .semibold))
                         .foregroundStyle(player.dsp.enabled ? KlangTheme.accent : KlangTheme.textSecondary)
                         .frame(width: 44, height: 40)
                 }
                 .buttonStyle(.plain)
 
+                Spacer()
+
+                AirPlayRouteButton()
+                    .frame(width: 44, height: 40)
+
+                Spacer()
+
                 Button {
+                    KlangHaptics.selection()
                     withAnimation(.easeInOut(duration: 0.2)) {
                         mode = (mode == 2) ? 0 : 2
                     }
                 } label: {
                     Image(systemName: "list.bullet")
-                        .font(.system(size: 20, weight: .semibold))
+                        .font(.system(size: 19, weight: .semibold))
                         .foregroundStyle(mode == 2 ? .white : KlangTheme.textSecondary)
                         .frame(width: 44, height: 40)
                 }
                 .buttonStyle(.plain)
+                Spacer()
             }
-            .padding(.top, 6)
-            .padding(.bottom, 12)
+            .padding(.top, 4)
+            .padding(.bottom, 10)
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .offset(y: max(0, dismissDragY))
         .background {
             ambientBackdrop
         }
@@ -76,27 +93,20 @@ struct NowPlayingView: View {
         }
     }
 
-    // Properly clipped background layer — ZERO impact on foreground layout width!
     private var ambientBackdrop: some View {
         GeometryReader { geo in
             ZStack {
                 KlangTheme.canvas
                 if let track = player.currentTrack {
-                    AsyncImage(url: track.highResArtworkURL) { phase in
-                        if case .success(let img) = phase {
-                            img
-                                .resizable()
-                                .aspectRatio(contentMode: .fill)
-                                .frame(width: geo.size.width, height: geo.size.height)
-                                .blur(radius: 72)
-                                .opacity(0.42)
-                                .clipped()
-                        }
-                    }
+                    ArtworkImage(url: track.highResArtworkURL, size: max(geo.size.width, geo.size.height), cornerRadius: 0)
+                        .frame(width: geo.size.width, height: geo.size.height)
+                        .blur(radius: 74)
+                        .opacity(0.42)
+                        .clipped()
                 }
                 LinearGradient(
                     colors: [
-                        KlangTheme.canvas.opacity(0.26),
+                        KlangTheme.canvas.opacity(0.24),
                         KlangTheme.canvas.opacity(0.76),
                         KlangTheme.canvas.opacity(0.97),
                     ],
@@ -110,21 +120,23 @@ struct NowPlayingView: View {
         .ignoresSafeArea()
     }
 
-    // MARK: - Mode 0: Cover Mode (Exact 402×874 iPhone 17 Pro Proportions)
+    // MARK: - Mode 0: Cover Mode (Exact 402×874 iPhone 17 Pro Proportions + Swipe Down Dismiss)
 
     private var coverModeLayout: some View {
         GeometryReader { geo in
             let artSize = min(geo.size.width - 52, geo.size.height * 0.48, 350)
 
             VStack(spacing: 0) {
-                // Top Drag Handle + Minimal Controls
                 Capsule()
                     .fill(Color.white.opacity(0.28))
                     .frame(width: 38, height: 4)
-                    .padding(.top, 6)
+                    .padding(.top, 8)
 
                 HStack {
-                    Button { dismiss() } label: {
+                    Button {
+                        KlangHaptics.light()
+                        dismiss()
+                    } label: {
                         Image(systemName: "chevron.down")
                             .font(.system(size: 18, weight: .bold))
                             .foregroundStyle(KlangTheme.textSecondary)
@@ -153,25 +165,38 @@ struct NowPlayingView: View {
 
                 Spacer(minLength: 10)
 
-                // Centered Album Artwork with Horizontal Swipe Next/Prev
+                // Large Album Artwork (Swipe Left/Right = Next/Prev, Swipe Down = Dismiss)
                 if let track = player.currentTrack {
                     ArtworkImage(url: track.highResArtworkURL, size: max(220, artSize), cornerRadius: 20)
-                        .shadow(color: .black.opacity(0.52), radius: 26, y: 12)
+                        .shadow(color: .black.opacity(0.55), radius: 28, y: 12)
                         .scaleEffect(player.isPlaying ? 1.0 : 0.94)
                         .offset(x: artworkDragOffset)
-                        .animation(.spring(response: 0.38, dampingFraction: 0.78), value: player.isPlaying)
+                        .animation(.spring(response: 0.36, dampingFraction: 0.78), value: player.isPlaying)
                         .gesture(
-                            DragGesture(minimumDistance: 24)
+                            DragGesture(minimumDistance: 20)
                                 .onChanged { val in
-                                    artworkDragOffset = val.translation.width * 0.35
+                                    if abs(val.translation.height) > abs(val.translation.width) && val.translation.height > 0 {
+                                        dismissDragY = val.translation.height * 0.65
+                                    } else {
+                                        artworkDragOffset = val.translation.width * 0.35
+                                    }
                                 }
                                 .onEnded { val in
-                                    withAnimation(.spring(response: 0.3, dampingFraction: 0.8)) {
+                                    if dismissDragY > 90 {
+                                        KlangHaptics.light()
+                                        dismiss()
+                                        dismissDragY = 0
+                                        return
+                                    }
+                                    withAnimation(.spring(response: 0.28, dampingFraction: 0.8)) {
+                                        dismissDragY = 0
                                         artworkDragOffset = 0
                                     }
-                                    if val.translation.width < -65 {
+                                    if val.translation.width < -60 {
+                                        KlangHaptics.light()
                                         player.nextTrack(userInitiated: true)
-                                    } else if val.translation.width > 65 {
+                                    } else if val.translation.width > 60 {
+                                        KlangHaptics.light()
                                         player.previousTrack()
                                     }
                                 }
@@ -208,6 +233,7 @@ struct NowPlayingView: View {
                         }
                         Spacer(minLength: 8)
                         Button {
+                            KlangHaptics.medium()
                             library.toggleLike(track)
                         } label: {
                             let liked = library.isLiked(track)
@@ -221,25 +247,24 @@ struct NowPlayingView: View {
                     .padding(.horizontal, 26)
                 }
 
-                // Scrubber Timeline
-                VStack(spacing: 4) {
-                    Slider(
+                // Apple Music Style Slim Interactive Scrubber
+                VStack(spacing: 2) {
+                    KlangScrubber(
                         value: Binding(
                             get: { isScrubbing ? scrubTime : player.currentTime },
-                            set: { newVal in
-                                scrubTime = newVal
-                                isScrubbing = true
-                            }
+                            set: { newVal in scrubTime = newVal }
                         ),
-                        in: 0...max(player.duration, 1),
+                        range: 0...max(player.duration, 1),
                         onEditingChanged: { editing in
-                            if !editing {
+                            if editing {
+                                scrubTime = player.currentTime
+                                isScrubbing = true
+                            } else {
                                 player.seek(to: scrubTime)
                                 isScrubbing = false
                             }
                         }
                     )
-                    .tint(.white)
 
                     HStack {
                         Text(KlangTheme.formatTime(isScrubbing ? scrubTime : player.currentTime))
@@ -251,31 +276,40 @@ struct NowPlayingView: View {
                     .monospacedDigit()
                 }
                 .padding(.horizontal, 26)
-                .padding(.top, 12)
+                .padding(.top, 10)
 
-                // Transport Controls
+                // Spacious Transport Controls
                 HStack {
-                    Button { player.isShuffled.toggle() } label: {
+                    Button {
+                        KlangHaptics.selection()
+                        player.isShuffled.toggle()
+                    } label: {
                         Image(systemName: "shuffle")
                             .font(.system(size: 18, weight: .semibold))
                             .foregroundStyle(player.isShuffled ? KlangTheme.accent : KlangTheme.textSecondary)
-                            .frame(width: 36, height: 36)
+                            .frame(width: 38, height: 38)
                     }
                     .buttonStyle(.plain)
 
                     Spacer()
 
-                    Button { player.previousTrack() } label: {
+                    Button {
+                        KlangHaptics.light()
+                        player.previousTrack()
+                    } label: {
                         Image(systemName: "backward.fill")
                             .font(.system(size: 28, weight: .bold))
                             .foregroundStyle(.white)
-                            .frame(width: 46, height: 46)
+                            .frame(width: 48, height: 48)
                     }
                     .buttonStyle(.plain)
 
                     Spacer()
 
-                    Button { player.togglePlayPause() } label: {
+                    Button {
+                        KlangHaptics.medium()
+                        player.togglePlayPause()
+                    } label: {
                         ZStack {
                             Circle()
                                 .fill(.white)
@@ -294,21 +328,27 @@ struct NowPlayingView: View {
 
                     Spacer()
 
-                    Button { player.nextTrack(userInitiated: true) } label: {
+                    Button {
+                        KlangHaptics.light()
+                        player.nextTrack(userInitiated: true)
+                    } label: {
                         Image(systemName: "forward.fill")
                             .font(.system(size: 28, weight: .bold))
                             .foregroundStyle(.white)
-                            .frame(width: 46, height: 46)
+                            .frame(width: 48, height: 48)
                     }
                     .buttonStyle(.plain)
 
                     Spacer()
 
-                    Button { player.repeatMode = player.repeatMode.next } label: {
+                    Button {
+                        KlangHaptics.selection()
+                        player.repeatMode = player.repeatMode.next
+                    } label: {
                         Image(systemName: player.repeatMode.systemImage)
                             .font(.system(size: 18, weight: .semibold))
                             .foregroundStyle(player.repeatMode == .off ? KlangTheme.textSecondary : KlangTheme.accent)
-                            .frame(width: 36, height: 36)
+                            .frame(width: 38, height: 38)
                     }
                     .buttonStyle(.plain)
                 }
@@ -327,15 +367,13 @@ struct NowPlayingView: View {
             if let track = player.currentTrack {
                 HStack(spacing: 10) {
                     ArtworkImage(url: track.highResArtworkURL, size: 40, cornerRadius: 8)
-                    HStack(spacing: 5) {
+                    VStack(alignment: .leading, spacing: 1) {
                         Text(track.title)
                             .font(.system(size: 15, weight: .bold))
                             .foregroundStyle(.white)
                             .lineLimit(1)
-                        Text("·")
-                            .foregroundStyle(KlangTheme.textMuted)
                         Text(track.artist)
-                            .font(.system(size: 14, weight: .medium))
+                            .font(.system(size: 12, weight: .medium))
                             .foregroundStyle(KlangTheme.textSecondary)
                             .lineLimit(1)
                     }
@@ -362,6 +400,7 @@ struct NowPlayingView: View {
                                 ForEach(Array(lyr.syncedLines.enumerated()), id: \.element.id) { idx, line in
                                     let isCurrent = idx == activeIdx
                                     Button {
+                                        KlangHaptics.selection()
                                         player.seek(to: max(0, line.timeSeconds - player.lyricsOffsetSeconds))
                                     } label: {
                                         VStack(alignment: .leading, spacing: 5) {
@@ -417,6 +456,7 @@ struct NowPlayingView: View {
             HStack {
                 if let lyr = player.lyrics, lyr.needsKoreanTranslation {
                     Button {
+                        KlangHaptics.light()
                         player.toggleLyricsTranslation()
                     } label: {
                         HStack(spacing: 5) {
@@ -440,12 +480,13 @@ struct NowPlayingView: View {
                 Spacer()
 
                 Button {
+                    KlangHaptics.medium()
                     player.togglePlayPause()
                 } label: {
                     ZStack {
                         Circle()
                             .fill(.white)
-                            .frame(width: 42, height: 42)
+                            .frame(width: 44, height: 44)
                         Image(systemName: player.isPlaying ? "pause.fill" : "play.fill")
                             .font(.system(size: 16, weight: .black))
                             .foregroundStyle(.black)
@@ -490,11 +531,13 @@ struct NowPlayingView: View {
                             isCurrent: idx == player.currentIndex,
                             isPlaying: player.isPlaying,
                             isLiked: library.isLiked(track),
+                            playlists: library.playlists,
                             showDivider: idx < player.queue.count - 1,
                             onTap: { player.playAt(index: idx) },
                             onPlayNext: { player.playNext(track) },
                             onAddToQueue: { player.appendToQueue(track) },
-                            onToggleLike: { library.toggleLike(track) }
+                            onToggleLike: { library.toggleLike(track) },
+                            onAddToPlaylist: { pid in library.addTrack(track, toPlaylist: pid) }
                         )
                     }
                 }
@@ -511,6 +554,16 @@ struct NowPlayingView: View {
                     if isSaved { offline.delete(videoId: track.videoId) } else { offline.download(track) }
                 } label: {
                     Label(isSaved ? "오프라인 저장 삭제" : "오프라인 저장", systemImage: isSaved ? "trash" : "arrow.down.circle")
+                }
+
+                if !library.playlists.isEmpty {
+                    Menu {
+                        ForEach(library.playlists) { pl in
+                            Button(pl.name) { library.addTrack(track, toPlaylist: pl.id) }
+                        }
+                    } label: {
+                        Label("플레이리스트에 담기", systemImage: "plus.rectangle.on.folder")
+                    }
                 }
             }
 

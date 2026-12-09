@@ -22,27 +22,27 @@ struct HomeView: View {
         NavigationStack {
             ScrollView {
                 VStack(alignment: .leading, spacing: 22) {
-                    // Clean Greeting
                     Text(KlangTheme.timeGreeting)
                         .font(.system(size: 26, weight: .heavy))
                         .foregroundStyle(.white)
-                        .padding(.horizontal, 16)
-                        .padding(.top, 4)
+                        .padding(.horizontal, 20)
+                        .padding(.top, 6)
 
-                    // 2x2 Compact Quick-Resume Glass Tiles (Spotify/Klang Calm Obsidian style)
+                    // 2x2 Quick-Resume Tiles (175pt + 12pt + 175pt = 362pt exact on iPhone 17 Pro 402pt!)
                     if !quickResumeTracks.isEmpty {
                         LazyVGrid(
-                            columns: [GridItem(.flexible(), spacing: 10), GridItem(.flexible(), spacing: 10)],
+                            columns: [GridItem(.flexible(), spacing: 12), GridItem(.flexible(), spacing: 12)],
                             spacing: 10
                         ) {
                             ForEach(quickResumeTracks) { track in
                                 let isActive = player.currentTrack?.videoId == track.videoId
                                 Button {
+                                    KlangHaptics.light()
                                     let sourceList = library.recentTracks.isEmpty ? chartTracks : library.recentTracks
                                     player.play(track: track, inList: sourceList)
                                 } label: {
                                     HStack(spacing: 10) {
-                                        ArtworkImage(url: track.highResArtworkURL, size: 48, cornerRadius: 8)
+                                        ArtworkImage(url: track.highResArtworkURL, size: 46, cornerRadius: 8)
                                         Text(track.title)
                                             .font(.system(size: 13, weight: .bold))
                                             .foregroundStyle(isActive ? KlangTheme.accent : .white)
@@ -51,7 +51,7 @@ struct HomeView: View {
                                         Spacer(minLength: 2)
                                     }
                                     .padding(6)
-                                    .frame(height: 60)
+                                    .frame(height: 58)
                                     .background(
                                         RoundedRectangle(cornerRadius: 12, style: .continuous)
                                             .fill(KlangTheme.surface)
@@ -64,18 +64,19 @@ struct HomeView: View {
                                 .buttonStyle(.plain)
                             }
                         }
-                        .padding(.horizontal, 16)
+                        .padding(.horizontal, 20)
                     }
 
-                    // Popular Charts / Personalized Picks (Borderless Rhythm)
+                    // Popular Charts / Personalized Picks
                     VStack(alignment: .leading, spacing: 6) {
                         HStack {
                             Text(auth.isSignedIn ? "맞춤 추천" : "인기 차트")
-                                .font(.system(size: 18, weight: .bold))
+                                .font(.system(size: 19, weight: .bold))
                                 .foregroundStyle(.white)
                             Spacer()
                             if !chartTracks.isEmpty {
                                 Button {
+                                    KlangHaptics.light()
                                     player.play(track: chartTracks[0], inList: chartTracks)
                                 } label: {
                                     Text("모두 재생")
@@ -92,7 +93,7 @@ struct HomeView: View {
                                 .buttonStyle(.plain)
                             }
                         }
-                        .padding(.horizontal, 16)
+                        .padding(.horizontal, 20)
                         .padding(.bottom, 4)
 
                         if isLoading && chartTracks.isEmpty {
@@ -124,11 +125,13 @@ struct HomeView: View {
                                         isCurrent: player.currentTrack?.videoId == track.videoId,
                                         isPlaying: player.isPlaying,
                                         isLiked: library.isLiked(track),
+                                        playlists: library.playlists,
                                         showDivider: idx < chartTracks.count - 1,
                                         onTap: { player.play(track: track, inList: chartTracks) },
                                         onPlayNext: { player.playNext(track) },
                                         onAddToQueue: { player.appendToQueue(track) },
-                                        onToggleLike: { library.toggleLike(track) }
+                                        onToggleLike: { library.toggleLike(track) },
+                                        onAddToPlaylist: { pid in library.addTrack(track, toPlaylist: pid) }
                                     )
                                 }
                             }
@@ -159,27 +162,41 @@ struct HomeView: View {
                             .font(.system(size: 18, weight: .heavy))
                             .foregroundStyle(KlangTheme.accent)
                         Text("Klang")
-                            .font(.system(size: 19, weight: .heavy))
+                            .font(.system(size: 20, weight: .heavy))
                             .foregroundStyle(.white)
                     }
                 }
                 ToolbarItem(placement: .topBarTrailing) {
-                    AccountAvatarButton(
-                        isSignedIn: auth.isSignedIn,
-                        isSyncing: library.isSyncingAccount,
-                        onSignIn: { showLoginSheet = true },
-                        onSync: {
-                            Task {
-                                await library.syncAccountLibrary()
-                                await loadFeed(force: true)
-                            }
-                        },
-                        onSignOut: {
-                            auth.signOut()
-                            library.clearAccountCache()
-                            Task { await loadFeed(force: true) }
+                    HStack(spacing: 10) {
+                        Button {
+                            KlangHaptics.light()
+                            onOpenEQ()
+                        } label: {
+                            Image(systemName: "slider.vertical.3")
+                                .font(.system(size: 15, weight: .bold))
+                                .foregroundStyle(player.dsp.enabled ? KlangTheme.accent : KlangTheme.textSecondary)
+                                .frame(width: 32, height: 32)
+                                .background(Circle().fill(KlangTheme.surfaceLight))
                         }
-                    )
+                        .buttonStyle(.plain)
+
+                        AccountAvatarButton(
+                            isSignedIn: auth.isSignedIn,
+                            isSyncing: library.isSyncingAccount,
+                            onSignIn: { showLoginSheet = true },
+                            onSync: {
+                                Task {
+                                    await library.syncAccountLibrary()
+                                    await loadFeed(force: true)
+                                }
+                            },
+                            onSignOut: {
+                                auth.signOut()
+                                library.clearAccountCache()
+                                Task { await loadFeed(force: true) }
+                            }
+                        )
+                    }
                 }
             }
             .sheet(isPresented: $showLoginSheet) {
@@ -198,7 +215,13 @@ struct HomeView: View {
         isLoading = true
         loadError = nil
         do {
-            chartTracks = try await InnertubeService.shared.fetchHomePicks()
+            let tracks = try await InnertubeService.shared.fetchHomePicks()
+            chartTracks = tracks
+            // Pre-resolve top 2 tracks in background so tapping starts playback near-instantly!
+            let topIds = tracks.prefix(2).map(\.videoId)
+            Task.detached(priority: .utility) {
+                await StreamResolver.shared.prefetch(videoIds: Array(topIds))
+            }
         } catch {
             loadError = "차트를 불러오지 못했습니다. 아래로 당겨 새로고침해 주세요."
         }

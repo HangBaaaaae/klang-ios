@@ -61,6 +61,7 @@ struct EqualizerSheet: View {
                         ForEach(EQPreset.allPresets) { preset in
                             let active = dsp.presetKey == preset.key && dsp.enabled
                             Button {
+                                KlangHaptics.selection()
                                 dsp.applyPreset(preset)
                             } label: {
                                 Text(preset.label)
@@ -244,6 +245,7 @@ struct EqualizerSheet: View {
 
     private func dspModeChip(_ title: String, isOn: Binding<Bool>) -> some View {
         Button {
+            KlangHaptics.light()
             isOn.wrappedValue.toggle()
             dsp.pushToBridge()
             dsp.saveState()
