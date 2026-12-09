@@ -7,7 +7,7 @@ struct LibraryView: View {
     @ObservedObject private var auth = KeychainAuthStore.shared
     @ObservedObject private var offline = OfflineDownloadManager.shared
 
-    @State private var selectedSection: Int = 0 // 0: 좋아요, 1: 오프라인, 2: 플레이리스트, 3: 최근
+    @State private var selectedSection: Int = 0 // 0: 좋아요, 1: 플레이리스트, 2: 오프라인
     @State private var showNewPlaylistAlert: Bool = false
     @State private var newPlaylistName: String = ""
     @State private var showLoginSheet: Bool = false
@@ -16,36 +16,26 @@ struct LibraryView: View {
     var body: some View {
         NavigationStack {
             VStack(spacing: 10) {
-                // Account Sync Status Card
-                accountBanner
-                    .padding(.horizontal, 16)
-                    .padding(.top, 6)
-
                 Picker("보관함", selection: $selectedSection) {
                     Text("좋아요").tag(0)
-                    Text("오프라인").tag(1)
-                    Text("목록").tag(2)
-                    Text("최근").tag(3)
+                    Text("플레이리스트").tag(1)
+                    Text("오프라인").tag(2)
                 }
                 .pickerStyle(.segmented)
                 .padding(.horizontal, 16)
+                .padding(.top, 8)
 
                 ScrollView {
                     VStack(spacing: 4) {
                         if selectedSection == 0 {
                             trackListSection(
                                 tracks: library.allLikedTracks,
-                                emptyText: "좋아요를 누른 곡이나 YouTube Music 좋아요 곡이 여기에 모입니다."
+                                emptyText: "좋아요를 누른 곡이 여기에 모입니다."
                             )
                         } else if selectedSection == 1 {
-                            offlineSection
-                        } else if selectedSection == 2 {
                             playlistsSection
                         } else {
-                            trackListSection(
-                                tracks: library.recentTracks,
-                                emptyText: "아직 감상한 곡이 없습니다."
-                            )
+                            offlineSection
                         }
                         Spacer(minLength: 96)
                     }
@@ -55,6 +45,38 @@ struct LibraryView: View {
             .navigationTitle("보관함")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
+                ToolbarItem(placement: .topBarLeading) {
+                    Menu {
+                        if auth.isSignedIn {
+                            Button {
+                                Task { await library.syncAccountLibrary() }
+                            } label: {
+                                Label("YouTube Music 동기화", systemImage: "arrow.clockwise")
+                            }
+                            Button("다시 로그인") { showLoginSheet = true }
+                            Divider()
+                            Button("로그아웃", role: .destructive) {
+                                auth.signOut()
+                                library.clearAccountCache()
+                            }
+                        } else {
+                            Button {
+                                showLoginSheet = true
+                            } label: {
+                                Label("YouTube Music 로그인", systemImage: "person.crop.circle.badge.plus")
+                            }
+                        }
+                    } label: {
+                        HStack(spacing: 5) {
+                            Image(systemName: auth.isSignedIn ? "person.crop.circle.fill" : "person.crop.circle")
+                                .font(.system(size: 16, weight: .semibold))
+                                .foregroundStyle(auth.isSignedIn ? Color(red: 0.55, green: 0.90, blue: 0.66) : KlangTheme.textSecondary)
+                            if library.isSyncingAccount {
+                                ProgressView().scaleEffect(0.65).tint(KlangTheme.accent)
+                            }
+                        }
+                    }
+                }
                 ToolbarItem(placement: .topBarTrailing) {
                     Button {
                         newPlaylistName = ""
@@ -71,7 +93,7 @@ struct LibraryView: View {
                 Button("취소", role: .cancel) {}
                 Button("만들기") {
                     library.createPlaylist(name: newPlaylistName)
-                    selectedSection = 2
+                    selectedSection = 1
                 }
             }
             .alert("오프라인 저장 곡 전체 삭제", isPresented: $showClearOfflineAlert) {
@@ -80,7 +102,7 @@ struct LibraryView: View {
                     offline.clearAll()
                 }
             } message: {
-                Text("저장된 \(offline.downloadedTracks.count)곡(\(offline.formattedStorageSize))을 기기에서 삭제합니다.")
+                Text("저장된 \(offline.downloadedTracks.count)곡(\(offline.formattedStorageSize))을 삭제합니다.")
             }
             .sheet(isPresented: $showLoginSheet) {
                 GoogleSignInSheet {
@@ -90,107 +112,28 @@ struct LibraryView: View {
         }
     }
 
-    private var accountBanner: some View {
-        HStack(spacing: 10) {
-            Image(systemName: auth.isSignedIn ? "checkmark.seal.fill" : "person.crop.circle.badge.plus")
-                .font(.system(size: 18, weight: .bold))
-                .foregroundStyle(auth.isSignedIn ? Color(red: 0.55, green: 0.90, blue: 0.66) : KlangTheme.accent)
-
-            VStack(alignment: .leading, spacing: 2) {
-                Text(auth.isSignedIn ? "YouTube Music 연동됨" : "YouTube Music 계정 연동")
-                    .font(.system(size: 13, weight: .bold))
-                    .foregroundStyle(.white)
-                Text(auth.isSignedIn
-                     ? "좋아요 \(library.accountLikedTracks.count)곡 · 재생목록 \(library.accountPlaylists.count)개"
-                     : "로그인하면 내 좋아요·재생목록·맞춤 추천이 동기화됩니다")
-                    .font(.system(size: 11, weight: .medium))
-                    .foregroundStyle(KlangTheme.textSecondary)
-                    .lineLimit(1)
-            }
-
-            Spacer()
-
-            if auth.isSignedIn {
-                Button {
-                    Task { await library.syncAccountLibrary() }
-                } label: {
-                    if library.isSyncingAccount {
-                        ProgressView().scaleEffect(0.75).tint(KlangTheme.accent)
-                    } else {
-                        Image(systemName: "arrow.clockwise")
-                            .font(.system(size: 14, weight: .bold))
-                            .foregroundStyle(.white)
-                            .padding(7)
-                            .background(Circle().fill(KlangTheme.surfaceLight))
-                    }
-                }
-                .buttonStyle(.plain)
-
-                Menu {
-                    Button("다시 로그인") { showLoginSheet = true }
-                    Button("로그아웃", role: .destructive) {
-                        auth.signOut()
-                        library.clearAccountCache()
-                    }
-                } label: {
-                    Image(systemName: "ellipsis")
-                        .font(.system(size: 14, weight: .bold))
-                        .foregroundStyle(KlangTheme.textSecondary)
-                        .padding(7)
-                }
-            } else {
-                Button {
-                    showLoginSheet = true
-                } label: {
-                    Text("로그인")
-                        .font(.system(size: 12, weight: .bold))
-                        .foregroundStyle(.white)
-                        .padding(.horizontal, 12)
-                        .padding(.vertical, 6)
-                        .background(Capsule().fill(KlangTheme.accent))
-                }
-                .buttonStyle(.plain)
-            }
-        }
-        .padding(.horizontal, 12)
-        .padding(.vertical, 10)
-        .background(
-            RoundedRectangle(cornerRadius: 13, style: .continuous)
-                .fill(KlangTheme.surface)
-                .overlay(
-                    RoundedRectangle(cornerRadius: 13, style: .continuous)
-                        .stroke(KlangTheme.hairline, lineWidth: 1)
-                )
-        )
-    }
-
     @ViewBuilder
     private var offlineSection: some View {
-        HStack {
-            VStack(alignment: .leading, spacing: 2) {
-                Text("저장된 곡 \(offline.downloadedTracks.count)곡")
-                    .font(.system(size: 14, weight: .bold))
-                    .foregroundStyle(.white)
-                Text("사용 용량: \(offline.formattedStorageSize) · 비행기 모드 재생 지원")
-                    .font(.system(size: 11, weight: .medium))
+        if !offline.downloadedTracks.isEmpty {
+            HStack {
+                Text("\(offline.downloadedTracks.count)곡 · \(offline.formattedStorageSize)")
+                    .font(.system(size: 12, weight: .semibold))
                     .foregroundStyle(KlangTheme.textSecondary)
-            }
-            Spacer()
-            if !offline.downloadedTracks.isEmpty {
+                Spacer()
                 Button("전체 삭제") {
                     showClearOfflineAlert = true
                 }
-                .font(.system(size: 12, weight: .bold))
-                .foregroundStyle(Color(red: 1.0, green: 0.48, blue: 0.54))
+                .font(.system(size: 12, weight: .semibold))
+                .foregroundStyle(KlangTheme.textMuted)
                 .buttonStyle(.plain)
             }
+            .padding(.horizontal, 16)
+            .padding(.vertical, 6)
         }
-        .padding(.horizontal, 16)
-        .padding(.vertical, 8)
 
         trackListSection(
             tracks: offline.downloadedTracks,
-            emptyText: "곡을 길게 누르거나 재생 화면에서 ↓ 버튼을 누르면 오프라인으로 저장됩니다."
+            emptyText: "곡을 길게 눌러 오프라인으로 저장할 수 있습니다."
         )
     }
 
@@ -199,16 +142,16 @@ struct LibraryView: View {
         if tracks.isEmpty {
             VStack(spacing: 10) {
                 Image(systemName: "music.note.list")
-                    .font(.system(size: 34))
+                    .font(.system(size: 32))
                     .foregroundStyle(KlangTheme.textMuted)
                 Text(emptyText)
                     .font(.system(size: 14))
                     .foregroundStyle(KlangTheme.textSecondary)
                     .multilineTextAlignment(.center)
-                    .padding(.horizontal, 30)
+                    .padding(.horizontal, 32)
             }
             .frame(maxWidth: .infinity)
-            .padding(.top, 60)
+            .padding(.top, 70)
         } else {
             HStack {
                 Button {
@@ -218,7 +161,7 @@ struct LibraryView: View {
                         .font(.system(size: 13, weight: .bold))
                         .foregroundStyle(.white)
                         .padding(.horizontal, 16)
-                        .padding(.vertical, 9)
+                        .padding(.vertical, 8)
                         .background(Capsule().fill(KlangTheme.accent))
                 }
                 .buttonStyle(.plain)
@@ -246,22 +189,15 @@ struct LibraryView: View {
 
     @ViewBuilder
     private var playlistsSection: some View {
-        VStack(alignment: .leading, spacing: 14) {
-            // Synced YouTube Music Playlists
+        VStack(alignment: .leading, spacing: 10) {
             if !library.accountPlaylists.isEmpty {
-                Text("YouTube Music 재생목록")
-                    .font(.system(size: 14, weight: .bold))
-                    .foregroundStyle(KlangTheme.textSecondary)
-                    .padding(.horizontal, 16)
-                    .padding(.top, 4)
-
                 LazyVStack(spacing: 8) {
                     ForEach(library.accountPlaylists) { rpl in
                         NavigationLink {
                             RemotePlaylistDetailView(playlist: rpl, player: player, library: library)
                         } label: {
                             HStack(spacing: 12) {
-                                ArtworkImage(url: rpl.artworkURL, size: 54, cornerRadius: 10)
+                                ArtworkImage(url: rpl.artworkURL, size: 52, cornerRadius: 10)
                                 VStack(alignment: .leading, spacing: 3) {
                                     Text(rpl.title)
                                         .font(.system(size: 15, weight: .bold))
@@ -274,17 +210,13 @@ struct LibraryView: View {
                                 }
                                 Spacer()
                                 Image(systemName: "chevron.right")
-                                    .font(.system(size: 13, weight: .semibold))
+                                    .font(.system(size: 12, weight: .semibold))
                                     .foregroundStyle(KlangTheme.textMuted)
                             }
-                            .padding(11)
+                            .padding(10)
                             .background(
-                                RoundedRectangle(cornerRadius: 13, style: .continuous)
+                                RoundedRectangle(cornerRadius: 12, style: .continuous)
                                     .fill(KlangTheme.surface)
-                                    .overlay(
-                                        RoundedRectangle(cornerRadius: 13, style: .continuous)
-                                            .stroke(KlangTheme.hairline, lineWidth: 1)
-                                    )
                             )
                             .padding(.horizontal, 16)
                         }
@@ -293,17 +225,11 @@ struct LibraryView: View {
                 }
             }
 
-            // Local Custom Playlists
             if !library.playlists.isEmpty {
-                Text("내 로컬 플레이리스트")
-                    .font(.system(size: 14, weight: .bold))
-                    .foregroundStyle(KlangTheme.textSecondary)
-                    .padding(.horizontal, 16)
-
                 LazyVStack(spacing: 8) {
                     ForEach(library.playlists) { pl in
                         HStack(spacing: 12) {
-                            ArtworkImage(url: pl.tracks.first?.highResArtworkURL, size: 54, cornerRadius: 10)
+                            ArtworkImage(url: pl.tracks.first?.highResArtworkURL, size: 52, cornerRadius: 10)
                             VStack(alignment: .leading, spacing: 3) {
                                 Text(pl.name)
                                     .font(.system(size: 15, weight: .bold))
@@ -318,20 +244,16 @@ struct LibraryView: View {
                                     player.play(track: first, inList: pl.tracks)
                                 } label: {
                                     Image(systemName: "play.circle.fill")
-                                        .font(.system(size: 28))
+                                        .font(.system(size: 26))
                                         .foregroundStyle(KlangTheme.accent)
                                 }
                                 .buttonStyle(.plain)
                             }
                         }
-                        .padding(11)
+                        .padding(10)
                         .background(
-                            RoundedRectangle(cornerRadius: 13, style: .continuous)
+                            RoundedRectangle(cornerRadius: 12, style: .continuous)
                                 .fill(KlangTheme.surface)
-                                .overlay(
-                                    RoundedRectangle(cornerRadius: 13, style: .continuous)
-                                        .stroke(KlangTheme.hairline, lineWidth: 1)
-                                )
                         )
                         .padding(.horizontal, 16)
                         .contextMenu {
@@ -346,20 +268,19 @@ struct LibraryView: View {
             }
 
             if library.accountPlaylists.isEmpty && library.playlists.isEmpty {
-                VStack(spacing: 12) {
+                VStack(spacing: 10) {
                     Image(systemName: "rectangle.stack.badge.plus")
-                        .font(.system(size: 34))
+                        .font(.system(size: 32))
                         .foregroundStyle(KlangTheme.textMuted)
-                    Text("YouTube Music 계정을 연동하거나 우측 상단 + 버튼으로 플레이리스트를 만들어보세요.")
+                    Text("좌측 상단 계정 연동 또는 + 버튼으로 추가하세요.")
                         .font(.system(size: 14))
                         .foregroundStyle(KlangTheme.textSecondary)
-                        .multilineTextAlignment(.center)
-                        .padding(.horizontal, 32)
                 }
                 .frame(maxWidth: .infinity)
-                .padding(.top, 60)
+                .padding(.top, 70)
             }
         }
+        .padding(.top, 4)
     }
 }
 
@@ -375,15 +296,12 @@ private struct RemotePlaylistDetailView: View {
         ScrollView {
             VStack(spacing: 12) {
                 HStack(spacing: 14) {
-                    ArtworkImage(url: playlist.artworkURL, size: 78, cornerRadius: 12)
-                    VStack(alignment: .leading, spacing: 5) {
+                    ArtworkImage(url: playlist.artworkURL, size: 74, cornerRadius: 12)
+                    VStack(alignment: .leading, spacing: 6) {
                         Text(playlist.title)
                             .font(.system(size: 18, weight: .heavy))
                             .foregroundStyle(.white)
                             .lineLimit(2)
-                        Text(tracks.isEmpty ? playlist.subtitle : "\(tracks.count)곡")
-                            .font(.system(size: 12, weight: .semibold))
-                            .foregroundStyle(KlangTheme.textSecondary)
                         if let first = tracks.first {
                             Button {
                                 player.play(track: first, inList: tracks)
@@ -404,9 +322,8 @@ private struct RemotePlaylistDetailView: View {
                 .padding(.top, 10)
 
                 if isLoading {
-                    ProgressView("트랙을 불러오는 중...")
+                    ProgressView()
                         .tint(KlangTheme.accent)
-                        .foregroundStyle(KlangTheme.textSecondary)
                         .padding(.top, 44)
                 } else {
                     LazyVStack(spacing: 2) {

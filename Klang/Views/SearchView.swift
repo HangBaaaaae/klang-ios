@@ -11,12 +11,9 @@ struct SearchView: View {
     @State private var errorMsg: String?
     @State private var suggestTask: Task<Void, Never>?
 
-    private let quickMoods = ["아이유", "DAY6", "뉴진스", "잔나비", "에스파", "로제", "Lo-Fi 집중", "드라이브 팝"]
-
     var body: some View {
         NavigationStack {
             VStack(spacing: 0) {
-                // Custom Obsidian Search Bar
                 HStack(spacing: 8) {
                     Image(systemName: "magnifyingglass")
                         .font(.system(size: 15, weight: .semibold))
@@ -62,19 +59,14 @@ struct SearchView: View {
                 .padding(.horizontal, 14)
                 .padding(.vertical, 11)
                 .background(
-                    RoundedRectangle(cornerRadius: 14, style: .continuous)
+                    RoundedRectangle(cornerRadius: 13, style: .continuous)
                         .fill(KlangTheme.surfaceLight)
-                        .overlay(
-                            RoundedRectangle(cornerRadius: 14, style: .continuous)
-                                .stroke(KlangTheme.hairline, lineWidth: 1)
-                        )
                 )
                 .padding(.horizontal, 16)
                 .padding(.vertical, 10)
 
                 ScrollView {
-                    VStack(alignment: .leading, spacing: 14) {
-                        // Autocomplete Suggestions
+                    VStack(alignment: .leading, spacing: 6) {
                         if !suggestions.isEmpty && results.isEmpty {
                             VStack(spacing: 0) {
                                 ForEach(suggestions, id: \.self) { item in
@@ -90,12 +82,9 @@ struct SearchView: View {
                                                 .font(.system(size: 15, weight: .medium))
                                                 .foregroundStyle(KlangTheme.textPrimary)
                                             Spacer()
-                                            Image(systemName: "arrow.up.left")
-                                                .font(.system(size: 12))
-                                                .foregroundStyle(KlangTheme.textMuted)
                                         }
                                         .padding(.horizontal, 18)
-                                        .padding(.vertical, 11)
+                                        .padding(.vertical, 12)
                                     }
                                     .buttonStyle(.plain)
                                     Divider().background(KlangTheme.hairline).padding(.leading, 42)
@@ -106,10 +95,9 @@ struct SearchView: View {
                         if isSearching {
                             HStack {
                                 Spacer()
-                                ProgressView("검색 중...")
+                                ProgressView()
                                     .tint(KlangTheme.accent)
-                                    .foregroundStyle(KlangTheme.textSecondary)
-                                    .padding(.top, 50)
+                                    .padding(.top, 60)
                                 Spacer()
                             }
                         } else if let err = errorMsg {
@@ -117,7 +105,7 @@ struct SearchView: View {
                                 .font(.system(size: 14))
                                 .foregroundStyle(KlangTheme.textSecondary)
                                 .frame(maxWidth: .infinity)
-                                .padding(.top, 50)
+                                .padding(.top, 60)
                         } else if !results.isEmpty {
                             LazyVStack(spacing: 2) {
                                 ForEach(results) { track in
@@ -134,38 +122,16 @@ struct SearchView: View {
                                 }
                             }
                         } else if query.isEmpty {
-                            VStack(alignment: .leading, spacing: 12) {
-                                Text("빠른 검색")
-                                    .font(.system(size: 16, weight: .bold))
-                                    .foregroundStyle(KlangTheme.textPrimary)
-                                    .padding(.horizontal, 16)
-                                    .padding(.top, 8)
-
-                                LazyVGrid(columns: [GridItem(.adaptive(minimum: 100), spacing: 8)], spacing: 8) {
-                                    ForEach(quickMoods, id: \.self) { tag in
-                                        Button {
-                                            query = tag
-                                            Task { await runSearch(tag) }
-                                        } label: {
-                                            Text(tag)
-                                                .font(.system(size: 13, weight: .semibold))
-                                                .foregroundStyle(KlangTheme.textPrimary)
-                                                .frame(maxWidth: .infinity)
-                                                .padding(.vertical, 11)
-                                                .background(
-                                                    RoundedRectangle(cornerRadius: 11, style: .continuous)
-                                                        .fill(KlangTheme.surface)
-                                                        .overlay(
-                                                            RoundedRectangle(cornerRadius: 11, style: .continuous)
-                                                                .stroke(KlangTheme.hairline, lineWidth: 1)
-                                                        )
-                                                )
-                                        }
-                                        .buttonStyle(.plain)
-                                    }
-                                }
-                                .padding(.horizontal, 16)
+                            VStack(spacing: 10) {
+                                Image(systemName: "magnifyingglass")
+                                    .font(.system(size: 30))
+                                    .foregroundStyle(KlangTheme.textMuted)
+                                Text("듣고 싶은 곡이나 아티스트를 검색하세요")
+                                    .font(.system(size: 14, weight: .medium))
+                                    .foregroundStyle(KlangTheme.textSecondary)
                             }
+                            .frame(maxWidth: .infinity)
+                            .padding(.top, 90)
                         }
 
                         Spacer(minLength: 96)
@@ -191,7 +157,7 @@ struct SearchView: View {
                 errorMsg = "검색 결과가 없습니다."
             }
         } catch {
-            errorMsg = "검색 중 오류가 발생했습니다. 네트워크를 확인해 주세요."
+            errorMsg = "검색 중 오류가 발생했습니다."
         }
         isSearching = false
     }

@@ -37,11 +37,14 @@ final class AudioPlayerManager: ObservableObject {
     private let player = AVPlayer()
     private var timeObserver: Any?
     private var endObserver: NSObjectProtocol?
+    private var itemStatusCancellable: AnyCancellable?
     private var playTask: Task<Void, Never>?
     private var lyricsTask: Task<Void, Never>?
     private var translateTask: Task<Void, Never>?
     private var sleepTimer: Timer?
     private var artworkImage: UIImage?
+    private var activeURL: URL?
+    private var tapFallbackUsed: Bool = false
 
     private let lyricsOffsetKeyPrefix = "klang_lyr_offset_"
 
@@ -81,7 +84,7 @@ final class AudioPlayerManager: ObservableObject {
             queue = [track]
             currentIndex = 0
             Task { [weak self] in
-                let related = await InnertubeService.shared.fetchRadioQueue(seedVideoId: track.videoId)
+                let related = await InnertubeService.shared.fetchRadioQueue(seedVideoId: track.videoId, seedArtist: track.artist)
                 guard let self, self.currentTrack?.videoId == track.videoId, !related.isEmpty else { return }
                 let existing = Set(self.queue.map(\.videoId))
                 self.queue.append(contentsOf: related.filter { !existing.contains($0.videoId) })
@@ -299,6 +302,10 @@ final class AudioPlayerManager: ObservableObject {
 
         let bridge = dsp.bridge
         let rate = playbackRate
+        tapFallbackUsed = false
+        activeURL = nil
+        itemStatusCancellable?.cancel()
+
         playTask = Task { [weak self] in
             guard let self else { return }
             do {
@@ -311,23 +318,8 @@ final class AudioPlayerManager: ObservableObject {
                     self.isPlayingOffline = false
                 }
                 guard !Task.isCancelled else { return }
-
-                let asset = AVURLAsset(url: url)
-                let item = AVPlayerItem(asset: asset)
-                item.audioTimePitchAlgorithm = .spectral
-
-                if let audioTrack = try? await asset.loadTracks(withMediaType: .audio).first {
-                    AudioTapProcessor.attach(to: item, track: audioTrack, bridge: bridge)
-                }
-
-                guard !Task.isCancelled else { return }
-                bridge.resetAll()
-                self.player.replaceCurrentItem(with: item)
-                self.player.playImmediately(atRate: rate)
-                self.isPlaying = true
-                self.isLoading = false
-                self.updateNowPlayingInfo()
-
+                self.activeURL = url
+                await self.startItem(url: url, rate: rate, attachTap: true, bridge: bridge, videoId: track.videoId)
                 self.prefetchNextTrack()
             } catch {
                 guard !Task.isCancelled else { return }
@@ -337,6 +329,51 @@ final class AudioPlayerManager: ObservableObject {
                 await StreamResolver.shared.invalidate(videoId: track.videoId)
             }
         }
+    }
+
+    private func startItem(url: URL, rate: Float, attachTap: Bool, bridge: OndaDSPBridge, videoId: String) async {
+        let asset = AVURLAsset(url: url)
+        let item = AVPlayerItem(asset: asset)
+        if abs(rate - 1.0) > 0.01 {
+            item.audioTimePitchAlgorithm = .timeDomain
+        }
+
+        if attachTap {
+            if let audioTrack = try? await asset.loadTracks(withMediaType: .audio).first {
+                AudioTapProcessor.attach(to: item, track: audioTrack, bridge: bridge)
+            }
+        }
+
+        guard currentTrack?.videoId == videoId else { return }
+
+        itemStatusCancellable = item.publisher(for: \.status)
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] status in
+                guard let self, self.currentTrack?.videoId == videoId else { return }
+                if status == .readyToPlay {
+                    self.isLoading = false
+                    self.errorMessage = nil
+                    self.updateNowPlayingInfo()
+                } else if status == .failed {
+                    // If CoreAudio MTAudioProcessingTap rejected a remote stream, immediately fall back to direct AVPlayer playback
+                    if attachTap && !self.tapFallbackUsed, let u = self.activeURL {
+                        self.tapFallbackUsed = true
+                        Task { @MainActor in
+                            await self.startItem(url: u, rate: self.playbackRate, attachTap: false, bridge: bridge, videoId: videoId)
+                        }
+                    } else {
+                        self.isLoading = false
+                        self.isPlaying = false
+                        self.errorMessage = "재생에 실패했습니다. 다음 곡으로 넘기거나 다시 눌러주세요."
+                    }
+                }
+            }
+
+        bridge.resetAll()
+        player.replaceCurrentItem(with: item)
+        player.playImmediately(atRate: rate)
+        isPlaying = true
+        updateNowPlayingInfo()
     }
 
     private func prefetchNextTrack() {

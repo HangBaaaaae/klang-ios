@@ -1,17 +1,29 @@
 import Foundation
 
-/// Lightweight, dependency-free YouTube Music InnerTube (`WEB_REMIX`) client for Korean/Global music discovery.
+/// Lightweight, dependency-free YouTube Music InnerTube (`WEB_REMIX`) client.
+/// Uses verified Korea-compatible playlist/search endpoints so it works reliably both logged-out and logged-in.
 actor InnertubeService {
     static let shared = InnertubeService()
 
     private let baseURL = "https://music.youtube.com/youtubei/v1"
-    private let userAgent = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36"
+    private let userAgent = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0.0.0 Safari/537.36"
+
+    // Official YouTube Music Korea Top 100 / Trending / Global Top 100 (verified live on KR IP)
+    private let krTopSongsBrowseId = "VLPL4fGSI1pDJn6jXS_Tv_N9B8Z0HTRVJE0m"
+    private let krTrendingBrowseId = "VLPL4fGSI1pDJn5S09aId3dUGp40ygUqmPGc"
+
+    private var dynamicClientVersion: String {
+        let fmt = DateFormatter()
+        fmt.timeZone = TimeZone(secondsFromGMT: 0)
+        fmt.dateFormat = "yyyyMMdd"
+        return "1.\(fmt.string(from: Date())).01.00"
+    }
 
     private var clientContext: [String: Any] {
         [
             "client": [
                 "clientName": "WEB_REMIX",
-                "clientVersion": "1.20241120.01.00",
+                "clientVersion": dynamicClientVersion,
                 "hl": "ko",
                 "gl": "KR",
                 "utcOffsetMinutes": 540,
@@ -54,21 +66,15 @@ actor InnertubeService {
         return json
     }
 
-    // MARK: - Search Songs
+    // MARK: - Search Songs (Unfiltered KR-compatible query -> instant ~20 tracks)
 
     func searchSongs(query: String) async throws -> [Track] {
         let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return [] }
 
-        // "Songs" filter param for YouTube Music WEB_REMIX
-        let songParams = "EgWKAQIIAWoMEAMQBBAJEAoQBRAV"
-        let json = try await post("search", body: ["query": trimmed, "params": songParams])
-        var tracks = extractTracks(from: json)
-        if tracks.isEmpty {
-            let fallback = try await post("search", body: ["query": trimmed])
-            tracks = extractTracks(from: fallback)
-        }
-        return deduplicate(tracks)
+        let json = try await post("search", body: ["query": trimmed])
+        let tracks = deduplicate(extractTracks(from: json))
+        return Array(tracks.prefix(30))
     }
 
     // MARK: - Search Suggestions
@@ -89,26 +95,31 @@ actor InnertubeService {
                 results.append(text)
             }
         }
-        return Array(NSOrderedSet(array: results).compactMap { $0 as? String }.prefix(7))
+        return Array(NSOrderedSet(array: results).compactMap { $0 as? String }.prefix(6))
     }
 
-    // MARK: - Korean Charts & Home Picks
+    // MARK: - Korea Top 100 & Personalized Home Picks
 
     func fetchKoreaCharts() async throws -> [Track] {
-        let json = try await post("browse", body: ["browseId": "FEmusic_charts"])
-        let tracks = deduplicate(extractTracks(from: json))
-        if !tracks.isEmpty {
-            return Array(tracks.prefix(30))
+        for bid in [krTopSongsBrowseId, krTrendingBrowseId] {
+            if let json = try? await post("browse", body: ["browseId": bid], authenticated: false) {
+                let tracks = deduplicate(extractTracks(from: json))
+                if !tracks.isEmpty {
+                    return Array(tracks.prefix(50))
+                }
+            }
         }
-        let home = try await post("browse", body: ["browseId": "FEmusic_home"])
-        return Array(deduplicate(extractTracks(from: home)).prefix(30))
+        // Last resort: search popular Korean music
+        return try await searchSongs(query: "한국 인기 노래 TOP 100")
     }
 
     func fetchHomePicks() async throws -> [Track] {
-        let json = try await post("browse", body: ["browseId": "FEmusic_home"])
-        let tracks = deduplicate(extractTracks(from: json))
-        if !tracks.isEmpty {
-            return Array(tracks.prefix(30))
+        if KeychainAuthStore.shared.authHeadersSnapshot() != nil,
+           let json = try? await post("browse", body: ["browseId": "FEmusic_home"], authenticated: true) {
+            let tracks = deduplicate(extractTracks(from: json))
+            if tracks.count >= 5 {
+                return Array(tracks.prefix(40))
+            }
         }
         return try await fetchKoreaCharts()
     }
@@ -117,7 +128,7 @@ actor InnertubeService {
 
     func fetchAccountLikedSongs() async throws -> [Track] {
         for bid in ["VLLM", "FEmusic_liked_videos"] {
-            if let json = try? await post("browse", body: ["browseId": bid]) {
+            if let json = try? await post("browse", body: ["browseId": bid], authenticated: true) {
                 let tracks = deduplicate(extractTracks(from: json))
                 if !tracks.isEmpty {
                     return Array(tracks.prefix(150))
@@ -128,7 +139,7 @@ actor InnertubeService {
     }
 
     func fetchAccountPlaylists() async throws -> [RemotePlaylist] {
-        let json = try await post("browse", body: ["browseId": "FEmusic_liked_playlists"])
+        let json = try await post("browse", body: ["browseId": "FEmusic_liked_playlists"], authenticated: true)
         var out: [RemotePlaylist] = []
         var seen = Set<String>()
 
@@ -151,39 +162,46 @@ actor InnertubeService {
 
     func fetchPlaylistTracks(browseId: String) async throws -> [Track] {
         let normalized = browseId.hasPrefix("VL") ? browseId : "VL\(browseId)"
-        let json = try await post("browse", body: ["browseId": normalized])
+        let json = try await post("browse", body: ["browseId": normalized], authenticated: true)
         return deduplicate(extractTracks(from: json))
     }
 
     // MARK: - Radio / Up Next Queue
 
-    func fetchRadioQueue(seedVideoId: String) async -> [Track] {
-        guard let json = try? await post("next", body: [
+    func fetchRadioQueue(seedVideoId: String, seedArtist: String = "") async -> [Track] {
+        if let json = try? await post("next", body: [
             "videoId": seedVideoId,
             "playlistId": "RDAMVM\(seedVideoId)",
             "isAudioOnly": true,
-        ]) else {
-            return []
+        ]) {
+            var out: [Track] = []
+            findObjects(named: "playlistPanelVideoRenderer", in: json) { obj in
+                guard let vid = obj["videoId"] as? String, !vid.isEmpty else { return }
+                let title = joinRuns(obj["title"]) ?? ""
+                guard !title.isEmpty else { return }
+                let byline = joinRuns(obj["shortBylineText"]) ?? joinRuns(obj["longBylineText"]) ?? "YouTube Music"
+                let artist = byline.components(separatedBy: " • ").first?.trimmingCharacters(in: .whitespaces) ?? byline
+                let durStr = joinRuns(obj["lengthText"]) ?? ""
+                let thumb = extractBestThumbnail(obj["thumbnail"])
+                out.append(Track(
+                    videoId: vid,
+                    title: title,
+                    artist: artist,
+                    album: "",
+                    durationSeconds: parseDuration(durStr),
+                    thumbnailURL: thumb
+                ))
+            }
+            let filtered = deduplicate(out).filter { $0.videoId != seedVideoId }
+            if !filtered.isEmpty {
+                return filtered
+            }
         }
-        var out: [Track] = []
-        findObjects(named: "playlistPanelVideoRenderer", in: json) { obj in
-            guard let vid = obj["videoId"] as? String, !vid.isEmpty else { return }
-            let title = joinRuns(obj["title"]) ?? ""
-            guard !title.isEmpty else { return }
-            let byline = joinRuns(obj["shortBylineText"]) ?? joinRuns(obj["longBylineText"]) ?? "Unknown"
-            let artist = byline.components(separatedBy: " • ").first?.trimmingCharacters(in: .whitespaces) ?? byline
-            let durStr = joinRuns(obj["lengthText"]) ?? ""
-            let thumb = extractBestThumbnail(obj["thumbnail"])
-            out.append(Track(
-                videoId: vid,
-                title: title,
-                artist: artist,
-                album: "",
-                durationSeconds: parseDuration(durStr),
-                thumbnailURL: thumb
-            ))
+        // Fallback: find related songs by the same artist
+        if !seedArtist.isEmpty, let related = try? await searchSongs(query: seedArtist) {
+            return Array(related.filter { $0.videoId != seedVideoId }.prefix(12))
         }
-        return deduplicate(out).filter { $0.videoId != seedVideoId }
+        return []
     }
 
     // MARK: - Recursive JSON Parsers
@@ -191,14 +209,12 @@ actor InnertubeService {
     private func extractTracks(from root: Any) -> [Track] {
         var tracks: [Track] = []
 
-        // 1. Standard list rows (Search, Charts, Quick Picks)
         findObjects(named: "musicResponsiveListItemRenderer", in: root) { obj in
             if let t = parseResponsiveItem(obj) {
                 tracks.append(t)
             }
         }
 
-        // 2. Two-row cards (Home shelves, Mood mixes)
         findObjects(named: "musicTwoRowItemRenderer", in: root) { obj in
             if let t = parseTwoRowItem(obj) {
                 tracks.append(t)
@@ -283,7 +299,7 @@ actor InnertubeService {
     }
 
     private func parseSubtitleRuns(_ runs: [String]) -> (artist: String, album: String, duration: Int) {
-        let ignored: Set<String> = [" • ", "•", "노래", "동영상", "Song", "Video", "곡", "싱글", "EP"]
+        let ignored: Set<String> = [" • ", "•", "노래", "동영상", "Song", "Video", "곡", "싱글", "EP", "에피소드"]
         var tokens: [String] = []
         var duration = 0
         for raw in runs {

@@ -9,54 +9,22 @@ struct HomeView: View {
     @State private var chartTracks: [Track] = []
     @State private var isLoading: Bool = false
     @State private var loadError: String?
-    @State private var showLoginSheet: Bool = false
 
     var body: some View {
         NavigationStack {
             ScrollView {
-                VStack(alignment: .leading, spacing: 24) {
-                    // Header Hero
-                    HStack(alignment: .center) {
-                        VStack(alignment: .leading, spacing: 4) {
-                            Text(KlangTheme.timeGreeting)
-                                .font(.system(size: 24, weight: .heavy))
-                                .foregroundStyle(KlangTheme.textPrimary)
-                            Text(auth.isSignedIn ? "YouTube Music 맞춤 추천 · 64-bit DSP" : "Klang Studio DSP · 64-bit Sound Engine")
-                                .font(.system(size: 12, weight: .semibold))
-                                .foregroundStyle(KlangTheme.textSecondary)
-                        }
-                        Spacer()
-                        Button(action: onOpenEQ) {
-                            HStack(spacing: 5) {
-                                Image(systemName: "slider.vertical.3")
-                                    .font(.system(size: 12, weight: .bold))
-                                Text(player.dsp.activePresetLabel)
-                                    .font(.system(size: 12, weight: .bold))
-                            }
-                            .foregroundStyle(player.dsp.enabled ? KlangTheme.accent : KlangTheme.textSecondary)
-                            .padding(.horizontal, 11)
-                            .padding(.vertical, 7)
-                            .background(
-                                Capsule()
-                                    .fill(player.dsp.enabled ? KlangTheme.accent.opacity(0.16) : KlangTheme.surfaceLight)
-                                    .overlay(
-                                        Capsule().stroke(
-                                            player.dsp.enabled ? KlangTheme.accent.opacity(0.45) : KlangTheme.hairline,
-                                            lineWidth: 1
-                                        )
-                                    )
-                            )
-                        }
-                        .buttonStyle(.plain)
-                    }
-                    .padding(.horizontal, 16)
-                    .padding(.top, 8)
+                VStack(alignment: .leading, spacing: 22) {
+                    Text(KlangTheme.timeGreeting)
+                        .font(.system(size: 24, weight: .heavy))
+                        .foregroundStyle(KlangTheme.textPrimary)
+                        .padding(.horizontal, 16)
+                        .padding(.top, 6)
 
                     // Recently Played Horizontal Shelf
                     if !library.recentTracks.isEmpty {
-                        VStack(alignment: .leading, spacing: 12) {
-                            Text("최근 감상한 곡")
-                                .font(.system(size: 18, weight: .bold))
+                        VStack(alignment: .leading, spacing: 10) {
+                            Text("최근 감상")
+                                .font(.system(size: 17, weight: .bold))
                                 .foregroundStyle(KlangTheme.textPrimary)
                                 .padding(.horizontal, 16)
 
@@ -66,8 +34,8 @@ struct HomeView: View {
                                         Button {
                                             player.play(track: track, inList: library.recentTracks)
                                         } label: {
-                                            VStack(alignment: .leading, spacing: 6) {
-                                                ArtworkImage(url: track.highResArtworkURL, size: 124, cornerRadius: 12)
+                                            VStack(alignment: .leading, spacing: 5) {
+                                                ArtworkImage(url: track.highResArtworkURL, size: 120, cornerRadius: 12)
                                                 Text(track.title)
                                                     .font(.system(size: 13, weight: .semibold))
                                                     .foregroundStyle(KlangTheme.textPrimary)
@@ -77,7 +45,7 @@ struct HomeView: View {
                                                     .foregroundStyle(KlangTheme.textSecondary)
                                                     .lineLimit(1)
                                             }
-                                            .frame(width: 124)
+                                            .frame(width: 120)
                                         }
                                         .buttonStyle(.plain)
                                     }
@@ -87,11 +55,11 @@ struct HomeView: View {
                         }
                     }
 
-                    // Personalized Home Picks (if logged in) OR Korea Charts
-                    VStack(alignment: .leading, spacing: 10) {
+                    // Korea Top 100 / Personalized Picks
+                    VStack(alignment: .leading, spacing: 8) {
                         HStack {
-                            Text(auth.isSignedIn ? "맞춤 추천 · 빠른 선곡" : "인기 차트 · 추천 선곡")
-                                .font(.system(size: 18, weight: .bold))
+                            Text(auth.isSignedIn ? "맞춤 추천" : "인기 차트")
+                                .font(.system(size: 17, weight: .bold))
                                 .foregroundStyle(KlangTheme.textPrimary)
                             Spacer()
                             if !chartTracks.isEmpty {
@@ -113,10 +81,9 @@ struct HomeView: View {
                         if isLoading && chartTracks.isEmpty {
                             HStack {
                                 Spacer()
-                                ProgressView("선곡을 불러오는 중...")
+                                ProgressView()
                                     .tint(KlangTheme.accent)
-                                    .foregroundStyle(KlangTheme.textSecondary)
-                                    .padding(.vertical, 44)
+                                    .padding(.vertical, 48)
                                 Spacer()
                             }
                         } else if let err = loadError, chartTracks.isEmpty {
@@ -124,14 +91,14 @@ struct HomeView: View {
                                 Text(err)
                                     .font(.system(size: 13))
                                     .foregroundStyle(KlangTheme.textSecondary)
-                                Button("다시 불러오기") {
+                                Button("다시 시도") {
                                     Task { await loadFeed(force: true) }
                                 }
                                 .buttonStyle(.bordered)
                                 .tint(KlangTheme.accent)
                             }
                             .frame(maxWidth: .infinity)
-                            .padding(.vertical, 36)
+                            .padding(.vertical, 40)
                         } else {
                             LazyVStack(spacing: 2) {
                                 ForEach(chartTracks) { track in
@@ -179,20 +146,10 @@ struct HomeView: View {
                     }
                 }
                 ToolbarItem(placement: .topBarTrailing) {
-                    Button {
-                        showLoginSheet = true
-                    } label: {
-                        Image(systemName: auth.isSignedIn ? "person.crop.circle.badge.checkmark" : "person.crop.circle")
-                            .font(.system(size: 18, weight: .semibold))
-                            .foregroundStyle(auth.isSignedIn ? Color(red: 0.55, green: 0.90, blue: 0.66) : KlangTheme.textSecondary)
-                    }
-                }
-            }
-            .sheet(isPresented: $showLoginSheet) {
-                GoogleSignInSheet {
-                    Task {
-                        await loadFeed(force: true)
-                        await library.syncAccountLibrary()
+                    Button(action: onOpenEQ) {
+                        Image(systemName: "slider.vertical.3")
+                            .font(.system(size: 16, weight: .bold))
+                            .foregroundStyle(player.dsp.enabled ? KlangTheme.accent : KlangTheme.textSecondary)
                     }
                 }
             }
@@ -204,15 +161,9 @@ struct HomeView: View {
         isLoading = true
         loadError = nil
         do {
-            let tracks: [Track]
-            if auth.isSignedIn {
-                tracks = try await InnertubeService.shared.fetchHomePicks()
-            } else {
-                tracks = try await InnertubeService.shared.fetchKoreaCharts()
-            }
-            chartTracks = tracks
+            chartTracks = try await InnertubeService.shared.fetchHomePicks()
         } catch {
-            loadError = "네트워크 연결을 확인해 주세요."
+            loadError = "차트를 불러오지 못했습니다. 아래로 당겨 새로고침해 주세요."
         }
         isLoading = false
     }

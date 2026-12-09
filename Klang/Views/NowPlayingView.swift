@@ -6,12 +6,12 @@ struct NowPlayingView: View {
     @ObservedObject private var offline = OfflineDownloadManager.shared
     @Environment(\.dismiss) private var dismiss
 
-    @State private var activeTab: Int = 0 // 0: 커버, 1: 가사, 2: 재생 목록
+    @State private var mode: Int = 0 // 0: 커버, 1: 가사, 2: 재생 목록
     @State private var showEQ: Bool = false
     @State private var isScrubbing: Bool = false
     @State private var scrubTime: Double = 0
 
-    private let speedChoices: [Float] = [0.75, 0.9, 1.0, 1.1, 1.25, 1.5, 2.0]
+    private let speedChoices: [Float] = [0.75, 1.0, 1.25, 1.5, 2.0]
 
     var body: some View {
         ZStack {
@@ -22,14 +22,14 @@ struct NowPlayingView: View {
                         img
                             .resizable()
                             .scaledToFill()
-                            .blur(radius: 64)
-                            .opacity(0.32)
+                            .blur(radius: 68)
+                            .opacity(0.30)
                             .ignoresSafeArea()
                     }
                 }
                 LinearGradient(
                     colors: [
-                        KlangTheme.canvas.opacity(0.35),
+                        KlangTheme.canvas.opacity(0.32),
                         KlangTheme.canvas.opacity(0.88),
                         KlangTheme.canvas,
                     ],
@@ -39,68 +39,47 @@ struct NowPlayingView: View {
                 .ignoresSafeArea()
             }
 
-            VStack(spacing: 12) {
+            VStack(spacing: 14) {
                 Capsule()
-                    .fill(Color.white.opacity(0.28))
-                    .frame(width: 40, height: 4)
+                    .fill(Color.white.opacity(0.26))
+                    .frame(width: 38, height: 4)
                     .padding(.top, 10)
 
-                // Top Header Bar
+                // Ultra-clean Top Bar: Close + More Menu (Offline / Speed / Sleep Timer / Sync)
                 HStack {
                     Button {
                         dismiss()
                     } label: {
                         Image(systemName: "chevron.down")
-                            .font(.system(size: 17, weight: .bold))
+                            .font(.system(size: 18, weight: .bold))
                             .foregroundStyle(KlangTheme.textSecondary)
-                            .frame(width: 36, height: 36)
+                            .frame(width: 38, height: 38)
                     }
                     .buttonStyle(.plain)
 
                     Spacer()
 
-                    Picker("모드", selection: $activeTab) {
-                        Text("커버").tag(0)
-                        Text("가사").tag(1)
-                        Text("재생 목록").tag(2)
+                    if let timerText = player.sleepTimerBadgeText {
+                        Label(timerText, systemImage: "moon.zzz")
+                            .font(.system(size: 11, weight: .bold))
+                            .foregroundStyle(KlangTheme.accent)
+                            .monospacedDigit()
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 4)
+                            .background(Capsule().fill(KlangTheme.accent.opacity(0.15)))
                     }
-                    .pickerStyle(.segmented)
-                    .frame(width: 224)
 
                     Spacer()
 
-                    if let track = player.currentTrack {
-                        let isSaved = offline.isDownloaded(track.videoId)
-                        let isBusy = offline.isDownloading(track.videoId)
-                        Button {
-                            if isSaved {
-                                offline.delete(videoId: track.videoId)
-                            } else {
-                                offline.download(track)
-                            }
-                        } label: {
-                            if isBusy {
-                                ProgressView()
-                                    .scaleEffect(0.75)
-                                    .tint(KlangTheme.accent)
-                                    .frame(width: 36, height: 36)
-                            } else {
-                                Image(systemName: isSaved ? "arrow.down.circle.fill" : "arrow.down.circle")
-                                    .font(.system(size: 18, weight: .semibold))
-                                    .foregroundStyle(isSaved ? Color(red: 0.55, green: 0.90, blue: 0.66) : KlangTheme.textSecondary)
-                                    .frame(width: 36, height: 36)
-                            }
-                        }
-                        .buttonStyle(.plain)
-                    }
+                    moreMenu
                 }
                 .padding(.horizontal, 16)
 
-                // Center Content: Artwork / Synced Lyrics / Queue
+                // Center Stage
                 Group {
-                    if activeTab == 0 {
+                    if mode == 0 {
                         artworkStage
-                    } else if activeTab == 1 {
+                    } else if mode == 1 {
                         lyricsStage
                     } else {
                         queueStage
@@ -113,28 +92,18 @@ struct NowPlayingView: View {
                         .font(.system(size: 12, weight: .semibold))
                         .foregroundStyle(Color(red: 1.0, green: 0.55, blue: 0.60))
                         .padding(.horizontal, 14)
-                        .padding(.vertical, 6)
+                        .padding(.vertical, 5)
                         .background(Capsule().fill(Color.red.opacity(0.18)))
                 }
 
-                // Track Metadata + Like
+                // Track Metadata + Heart
                 if let track = player.currentTrack {
                     HStack(alignment: .center, spacing: 12) {
                         VStack(alignment: .leading, spacing: 3) {
-                            HStack(spacing: 6) {
-                                Text(track.title)
-                                    .font(.system(size: 20, weight: .heavy))
-                                    .foregroundStyle(.white)
-                                    .lineLimit(1)
-                                if player.isPlayingOffline {
-                                    Text("OFFLINE")
-                                        .font(.system(size: 9, weight: .heavy))
-                                        .foregroundStyle(Color(red: 0.55, green: 0.90, blue: 0.66))
-                                        .padding(.horizontal, 6)
-                                        .padding(.vertical, 2)
-                                        .background(Capsule().fill(Color(red: 0.55, green: 0.90, blue: 0.66).opacity(0.16)))
-                                }
-                            }
+                            Text(track.title)
+                                .font(.system(size: 20, weight: .heavy))
+                                .foregroundStyle(.white)
+                                .lineLimit(1)
                             Text(track.artist)
                                 .font(.system(size: 14, weight: .medium))
                                 .foregroundStyle(KlangTheme.textSecondary)
@@ -155,7 +124,7 @@ struct NowPlayingView: View {
                     .padding(.horizontal, 24)
                 }
 
-                // Scrubbable Timeline
+                // Timeline
                 VStack(spacing: 4) {
                     Slider(
                         value: Binding(
@@ -243,83 +212,39 @@ struct NowPlayingView: View {
                     }
                     .buttonStyle(.plain)
                 }
-                .padding(.vertical, 2)
+                .padding(.vertical, 4)
 
-                // Bottom Utility Strip: Studio EQ · Playback Speed · Sleep Timer
-                HStack(spacing: 8) {
+                // Minimalist 3-Icon Bottom Row (Apple Music Style): Lyrics · EQ · Queue
+                HStack(spacing: 56) {
                     Button {
-                        showEQ = true
+                        mode = (mode == 1) ? 0 : 1
                     } label: {
-                        HStack(spacing: 5) {
-                            Image(systemName: "slider.vertical.3")
-                                .font(.system(size: 12, weight: .bold))
-                            Text(player.dsp.activePresetLabel)
-                                .font(.system(size: 12, weight: .bold))
-                        }
-                        .foregroundStyle(player.dsp.enabled ? KlangTheme.accent : KlangTheme.textSecondary)
-                        .padding(.horizontal, 12)
-                        .padding(.vertical, 8)
-                        .background(pillBackground(active: player.dsp.enabled))
+                        Image(systemName: mode == 1 ? "quote.bubble.fill" : "quote.bubble")
+                            .font(.system(size: 19, weight: .semibold))
+                            .foregroundStyle(mode == 1 ? KlangTheme.accent : KlangTheme.textSecondary)
+                            .frame(width: 40, height: 36)
                     }
                     .buttonStyle(.plain)
 
-                    // Playback Speed Menu
-                    Menu {
-                        ForEach(speedChoices, id: \.self) { rate in
-                            Button {
-                                player.setPlaybackRate(rate)
-                            } label: {
-                                let label = String(format: "%.2gx", rate)
-                                if abs(player.playbackRate - rate) < 0.01 {
-                                    Label(label, systemImage: "checkmark")
-                                } else {
-                                    Text(label)
-                                }
-                            }
-                        }
+                    Button {
+                        showEQ = true
                     } label: {
-                        HStack(spacing: 4) {
-                            Image(systemName: "gauge.with.needle")
-                                .font(.system(size: 12, weight: .bold))
-                            Text(String(format: "%.2gx", player.playbackRate))
-                                .font(.system(size: 12, weight: .bold))
-                                .monospacedDigit()
-                        }
-                        .foregroundStyle(abs(player.playbackRate - 1.0) > 0.01 ? KlangTheme.accent : KlangTheme.textSecondary)
-                        .padding(.horizontal, 12)
-                        .padding(.vertical, 8)
-                        .background(pillBackground(active: abs(player.playbackRate - 1.0) > 0.01))
+                        Image(systemName: "slider.vertical.3")
+                            .font(.system(size: 19, weight: .semibold))
+                            .foregroundStyle(player.dsp.enabled ? KlangTheme.accent : KlangTheme.textSecondary)
+                            .frame(width: 40, height: 36)
                     }
+                    .buttonStyle(.plain)
 
-                    // Sleep Timer Menu
-                    Menu {
-                        ForEach([15, 30, 45, 60], id: \.self) { mins in
-                            Button("\(mins)분 후 종료") {
-                                player.setSleepTimer(minutes: mins)
-                            }
-                        }
-                        Button("현재 곡 끝나면 종료") {
-                            player.setSleepAtEndOfTrack()
-                        }
-                        if player.sleepTimerBadgeText != nil {
-                            Divider()
-                            Button("타이머 끄기", role: .destructive) {
-                                player.cancelSleepTimer()
-                            }
-                        }
+                    Button {
+                        mode = (mode == 2) ? 0 : 2
                     } label: {
-                        HStack(spacing: 4) {
-                            Image(systemName: "moon.zzz")
-                                .font(.system(size: 12, weight: .bold))
-                            Text(player.sleepTimerBadgeText ?? "타이머")
-                                .font(.system(size: 12, weight: .bold))
-                                .monospacedDigit()
-                        }
-                        .foregroundStyle(player.sleepTimerBadgeText != nil ? KlangTheme.accent : KlangTheme.textSecondary)
-                        .padding(.horizontal, 12)
-                        .padding(.vertical, 8)
-                        .background(pillBackground(active: player.sleepTimerBadgeText != nil))
+                        Image(systemName: "list.bullet")
+                            .font(.system(size: 19, weight: .semibold))
+                            .foregroundStyle(mode == 2 ? KlangTheme.accent : KlangTheme.textSecondary)
+                            .frame(width: 40, height: 36)
                     }
+                    .buttonStyle(.plain)
                 }
                 .padding(.bottom, 16)
             }
@@ -329,22 +254,73 @@ struct NowPlayingView: View {
         }
     }
 
-    private func pillBackground(active: Bool) -> some View {
-        Capsule()
-            .fill(active ? KlangTheme.accent.opacity(0.15) : KlangTheme.surfaceLight)
-            .overlay(
-                Capsule().stroke(
-                    active ? KlangTheme.accent.opacity(0.42) : KlangTheme.hairline,
-                    lineWidth: 1
-                )
-            )
+    private var moreMenu: some View {
+        Menu {
+            if let track = player.currentTrack {
+                let isSaved = offline.isDownloaded(track.videoId)
+                Button {
+                    if isSaved {
+                        offline.delete(videoId: track.videoId)
+                    } else {
+                        offline.download(track)
+                    }
+                } label: {
+                    Label(isSaved ? "오프라인 저장 삭제" : "오프라인 저장", systemImage: isSaved ? "trash" : "arrow.down.circle")
+                }
+            }
+
+            Menu {
+                ForEach(speedChoices, id: \.self) { rate in
+                    Button {
+                        player.setPlaybackRate(rate)
+                    } label: {
+                        let txt = String(format: "%.2gx", rate)
+                        if abs(player.playbackRate - rate) < 0.01 {
+                            Label(txt, systemImage: "checkmark")
+                        } else {
+                            Text(txt)
+                        }
+                    }
+                }
+            } label: {
+                Label("재생 속도 (\(String(format: "%.2gx", player.playbackRate)))", systemImage: "gauge.with.needle")
+            }
+
+            Menu {
+                ForEach([15, 30, 45, 60], id: \.self) { mins in
+                    Button("\(mins)분 후 종료") { player.setSleepTimer(minutes: mins) }
+                }
+                Button("이 곡 끝나면 종료") { player.setSleepAtEndOfTrack() }
+                if player.sleepTimerBadgeText != nil {
+                    Divider()
+                    Button("타이머 끄기", role: .destructive) { player.cancelSleepTimer() }
+                }
+            } label: {
+                Label("수면 타이머", systemImage: "moon.zzz")
+            }
+
+            if mode == 1 {
+                Menu {
+                    Button("가사 0.2초 빠르게 (-0.2s)") { player.adjustLyricsOffset(by: -0.2) }
+                    Button("가사 0.2초 느리게 (+0.2s)") { player.adjustLyricsOffset(by: 0.2) }
+                    Button("싱크 초기화 (0.0s)") { player.resetLyricsOffset() }
+                } label: {
+                    Label("가사 싱크 조절 (\(String(format: "%+.1fs", player.lyricsOffsetSeconds)))", systemImage: "clock.arrow.2.circlepath")
+                }
+            }
+        } label: {
+            Image(systemName: "ellipsis")
+                .font(.system(size: 18, weight: .bold))
+                .foregroundStyle(KlangTheme.textSecondary)
+                .frame(width: 38, height: 38)
+        }
     }
 
     private var artworkStage: some View {
         VStack {
             Spacer()
             if let track = player.currentTrack {
-                ArtworkImage(url: track.highResArtworkURL, size: 296, cornerRadius: 20)
+                ArtworkImage(url: track.highResArtworkURL, size: 304, cornerRadius: 20)
                     .shadow(color: .black.opacity(0.55), radius: 26, y: 14)
                     .scaleEffect(player.isPlaying ? 1.0 : 0.94)
                     .animation(.spring(response: 0.4, dampingFraction: 0.78), value: player.isPlaying)
@@ -357,9 +333,8 @@ struct NowPlayingView: View {
         VStack(spacing: 6) {
             if player.isLoadingLyrics {
                 Spacer()
-                ProgressView("가사를 불러오는 중...")
+                ProgressView()
                     .tint(KlangTheme.accent)
-                    .foregroundStyle(KlangTheme.textSecondary)
                 Spacer()
             } else if let lyr = player.lyrics, lyr.isSynced {
                 let effectiveTime = player.currentTime + player.lyricsOffsetSeconds
@@ -404,70 +379,24 @@ struct NowPlayingView: View {
                     }
                 }
 
-                // Compact 1-Row Lyrics Utility Bar: Korean Translation + ±0.1s Sync Adjust
-                HStack(spacing: 8) {
-                    if lyr.needsKoreanTranslation {
-                        Button {
-                            player.toggleLyricsTranslation()
-                        } label: {
-                            HStack(spacing: 5) {
-                                if player.isTranslatingLyrics {
-                                    ProgressView().scaleEffect(0.65).tint(.white)
-                                } else {
-                                    Image(systemName: "character.bubble")
-                                        .font(.system(size: 11, weight: .bold))
-                                }
-                                Text("한글 번역")
-                                    .font(.system(size: 11, weight: .bold))
+                if lyr.needsKoreanTranslation {
+                    Button {
+                        player.toggleLyricsTranslation()
+                    } label: {
+                        HStack(spacing: 5) {
+                            if player.isTranslatingLyrics {
+                                ProgressView().scaleEffect(0.65).tint(.white)
                             }
-                            .foregroundStyle(player.showLyricsTranslation ? .white : KlangTheme.textSecondary)
-                            .padding(.horizontal, 11)
-                            .padding(.vertical, 6)
-                            .background(pillBackground(active: player.showLyricsTranslation))
+                            Text(player.showLyricsTranslation ? "한글 번역 켜짐" : "한글 번역")
+                                .font(.system(size: 12, weight: .bold))
                         }
-                        .buttonStyle(.plain)
+                        .foregroundStyle(player.showLyricsTranslation ? KlangTheme.accent : KlangTheme.textSecondary)
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 6)
+                        .background(Capsule().fill(KlangTheme.surfaceLight))
                     }
-
-                    Spacer()
-
-                    HStack(spacing: 6) {
-                        Button {
-                            player.adjustLyricsOffset(by: -0.1)
-                        } label: {
-                            Text("-0.1s")
-                                .font(.system(size: 11, weight: .bold))
-                                .foregroundStyle(KlangTheme.textSecondary)
-                                .padding(.horizontal, 8)
-                                .padding(.vertical, 5)
-                                .background(Capsule().fill(KlangTheme.surfaceLight))
-                        }
-                        .buttonStyle(.plain)
-
-                        Button {
-                            player.resetLyricsOffset()
-                        } label: {
-                            Text(String(format: "싱크 %+.1fs", player.lyricsOffsetSeconds))
-                                .font(.system(size: 11, weight: .bold))
-                                .foregroundStyle(abs(player.lyricsOffsetSeconds) > 0.01 ? KlangTheme.accent : KlangTheme.textMuted)
-                                .monospacedDigit()
-                        }
-                        .buttonStyle(.plain)
-
-                        Button {
-                            player.adjustLyricsOffset(by: 0.1)
-                        } label: {
-                            Text("+0.1s")
-                                .font(.system(size: 11, weight: .bold))
-                                .foregroundStyle(KlangTheme.textSecondary)
-                                .padding(.horizontal, 8)
-                                .padding(.vertical, 5)
-                                .background(Capsule().fill(KlangTheme.surfaceLight))
-                        }
-                        .buttonStyle(.plain)
-                    }
+                    .buttonStyle(.plain)
                 }
-                .padding(.horizontal, 22)
-                .padding(.vertical, 4)
             } else if let plain = player.lyrics?.plainText, !plain.isEmpty {
                 ScrollView {
                     Text(plain)
@@ -479,14 +408,9 @@ struct NowPlayingView: View {
                 }
             } else {
                 Spacer()
-                VStack(spacing: 10) {
-                    Image(systemName: "quote.bubble")
-                        .font(.system(size: 32))
-                        .foregroundStyle(KlangTheme.textMuted)
-                    Text("이 곡의 싱크 가사를 찾지 못했습니다.")
-                        .font(.system(size: 14, weight: .medium))
-                        .foregroundStyle(KlangTheme.textSecondary)
-                }
+                Text("싱크 가사가 없습니다.")
+                    .font(.system(size: 14, weight: .medium))
+                    .foregroundStyle(KlangTheme.textSecondary)
                 Spacer()
             }
         }
