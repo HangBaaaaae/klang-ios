@@ -98,6 +98,13 @@ final class LibraryStore: ObservableObject {
         save(playlists, to: playlistsURL)
     }
 
+    func renamePlaylist(id: UUID, newName: String) {
+        let trimmed = newName.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, let idx = playlists.firstIndex(where: { $0.id == id }) else { return }
+        playlists[idx].name = trimmed
+        save(playlists, to: playlistsURL)
+    }
+
     func addTrack(_ track: Track, toPlaylist playlistId: UUID) {
         guard let idx = playlists.firstIndex(where: { $0.id == playlistId }) else { return }
         if !playlists[idx].tracks.contains(where: { $0.videoId == track.videoId }) {

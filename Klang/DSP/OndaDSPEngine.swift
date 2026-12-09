@@ -159,22 +159,29 @@ private struct PersistedDSPState: Codable {
 final class OndaDSPEngine: ObservableObject {
     let bridge = OndaDSPBridge()
 
-    @Published var enabled: Bool = true
+    @Published var enabled: Bool = false
     @Published var bypassCompare: Bool = false
-    @Published var presetKey: String = "harman"
+    @Published var presetKey: String = "flat"
     @Published var freqs: [Double] = EQPreset.isoFreqs
-    @Published var bandsDB: [Double] = EQPreset.allPresets[1].bands
-    @Published var qs: [Double] = EQPreset.allPresets[1].qs
+    @Published var bandsDB: [Double] = EQPreset.allPresets[0].bands
+    @Published var qs: [Double] = EQPreset.allPresets[0].qs
     @Published var kinds: [Int32] = EQPreset.defaultKinds
-    @Published var preampDB: Double = EQPreset.allPresets[1].preamp
-    @Published var autoLoudness: Bool = true
+    @Published var preampDB: Double = EQPreset.allPresets[0].preamp
+    @Published var autoLoudness: Bool = false
     @Published var nightMode: Bool = false
     @Published var vocalBoost: Bool = false
     @Published var crossfeed: Bool = false
     @Published var stereoWidth: Double = 1.0
     @Published var lrBalance: Double = 0.0
 
-    private let storageKey = "klang_dsp_state_v1"
+    private let storageKey = "klang_dsp_state_v2"
+    private var debouncedSaveTask: Task<Void, Never>?
+
+    /// True only when at least one DSP stage is actually enabled (skips MTAudioProcessingTap when false!).
+    var isProcessingActive: Bool {
+        enabled || autoLoudness || nightMode || vocalBoost || crossfeed
+            || abs(stereoWidth - 1.0) > 0.01 || abs(lrBalance) > 0.01
+    }
 
     var activePresetLabel: String {
         if !enabled { return "EQ 끔" }
@@ -214,13 +221,24 @@ final class OndaDSPEngine: ObservableObject {
         let maxBoost = bandsDB.max() ?? 0.0
         preampDB = maxBoost > 0 ? -min(maxBoost + 0.5, 12.0) : 0.0
         pushToBridge()
-        saveState()
+        scheduleSaveState()
+    }
+
+    func scheduleSaveState() {
+        debouncedSaveTask?.cancel()
+        debouncedSaveTask = Task { [weak self] in
+            try? await Task.sleep(nanoseconds: 350_000_000)
+            guard !Task.isCancelled else { return }
+            self?.saveState()
+        }
     }
 
     func resetAll() {
         if let flat = EQPreset.allPresets.first(where: { $0.key == "flat" }) {
             applyPreset(flat)
         }
+        enabled = false
+        autoLoudness = false
         nightMode = false
         vocalBoost = false
         crossfeed = false

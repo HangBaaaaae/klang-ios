@@ -18,6 +18,10 @@ final class ArtworkMemoryCache {
     func set(_ image: UIImage, for url: URL) {
         cache.setObject(image, forKey: url as NSURL)
     }
+
+    func clear() {
+        cache.removeAllObjects()
+    }
 }
 
 struct ArtworkImage: View {
@@ -126,6 +130,45 @@ struct AirPlayRouteButton: UIViewRepresentable {
     }
 
     func updateUIView(_ uiView: AVRoutePickerView, context: Context) {}
+}
+
+struct SettingsAvatarButton: View {
+    let isSignedIn: Bool
+    let isSyncing: Bool
+    let action: () -> Void
+
+    var body: some View {
+        Button {
+            KlangHaptics.light()
+            action()
+        } label: {
+            ZStack(alignment: .bottomTrailing) {
+                Circle()
+                    .fill(KlangTheme.surfaceLight)
+                    .frame(width: 32, height: 32)
+                    .overlay(
+                        Group {
+                            if isSyncing {
+                                ProgressView().scaleEffect(0.65).tint(KlangTheme.accent)
+                            } else {
+                                Image(systemName: "person.fill")
+                                    .font(.system(size: 13, weight: .semibold))
+                                    .foregroundStyle(isSignedIn ? .white : KlangTheme.textSecondary)
+                            }
+                        }
+                    )
+                    .overlay(Circle().stroke(KlangTheme.hairline, lineWidth: 0.8))
+
+                if isSignedIn {
+                    Circle()
+                        .fill(Color(red: 0.32, green: 0.86, blue: 0.54))
+                        .frame(width: 9, height: 9)
+                        .overlay(Circle().stroke(KlangTheme.canvas, lineWidth: 1.5))
+                }
+            }
+        }
+        .buttonStyle(.plain)
+    }
 }
 
 struct AccountAvatarButton: View {

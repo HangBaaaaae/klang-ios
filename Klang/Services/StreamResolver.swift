@@ -8,8 +8,8 @@ struct ResolvedAudioStream: Sendable {
     let contentLength: Int64?
 }
 
-/// Ultra-fast M4A audio stream resolver with persistent vetted `visitorData` & request deduplication.
-/// Once `visitorData` passes last-byte verification once per 6h session, subsequent songs resolve in ~150-250ms!
+/// Ultra-fast M4A audio stream resolver with dedicated Keep-Alive HTTP session,
+/// Korea (`gl=KR`) Seoul CDN routing, persistent vetted `visitorData`, and parallel prefetching.
 actor StreamResolver {
     static let shared = StreamResolver()
 
@@ -21,9 +21,20 @@ actor StreamResolver {
     private let visionOSUserAgent = "com.google.visionos.youtube/1.02(RealityDevice14,1; U; CPU visionOS 25_6_0 like Mac OS X; GB)"
     private let browserUserAgent = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
 
-    private let tokenKey = "klang_vd_token"
-    private let tokenTimeKey = "klang_vd_minted_at"
-    private let tokenVettedKey = "klang_vd_vetted"
+    private let tokenKey = "klang_vd_token_kr"
+    private let tokenTimeKey = "klang_vd_minted_at_kr"
+    private let tokenVettedKey = "klang_vd_vetted_kr"
+
+    /// Dedicated URLSession isolated from artwork/lyrics traffic so `/player` calls stay warm & instant.
+    private let session: URLSession = {
+        let cfg = URLSessionConfiguration.default
+        cfg.timeoutIntervalForRequest = 6.5
+        cfg.timeoutIntervalForResource = 12.0
+        cfg.httpMaximumConnectionsPerHost = 6
+        cfg.waitsForConnectivity = false
+        cfg.urlCache = nil
+        return URLSession(configuration: cfg)
+    }()
 
     private var cache: [String: CachedEntry] = [:]
     private var inFlight: [String: Task<ResolvedAudioStream, Error>] = [:]
@@ -38,14 +49,22 @@ actor StreamResolver {
         vettedToken = ud.string(forKey: tokenVettedKey)
     }
 
-    /// Pre-warms `visitorData` at app launch so even the very first tap skips `/visitor_id`.
+    /// Pre-warms `visitorData` & TLS connection at app launch so even the very first tap starts fast.
     func warmUp() async {
         _ = await currentVisitorData(forceRefresh: false)
     }
 
-    func prefetch(videoIds: [String]) {
-        for vid in videoIds.prefix(2) {
-            if cache[vid] != nil || inFlight[vid] != nil { continue }
+    func cachedStream(for videoId: String) -> ResolvedAudioStream? {
+        if let entry = cache[videoId], entry.expiresAt > Date() {
+            return entry.stream
+        }
+        return nil
+    }
+
+    func prefetch(videoIds: [String], limit: Int = 4) {
+        for vid in videoIds.prefix(limit) {
+            if let entry = cache[vid], entry.expiresAt > Date() { continue }
+            if inFlight[vid] != nil { continue }
             Task(priority: .utility) {
                 _ = try? await self.resolveAudio(videoId: vid)
             }
@@ -61,7 +80,7 @@ actor StreamResolver {
         }
 
         let task = Task<ResolvedAudioStream, Error> {
-            // Tier 1: Fast direct VISIONOS InnerTube client (~180ms when visitorData is vetted)
+            // Tier 1: Direct VISIONOS InnerTube client (~250ms with Korea Seoul CDN edge!)
             if let direct = await self.resolveViaVisionOS(videoId: videoId) {
                 return direct
             }
@@ -118,12 +137,15 @@ actor StreamResolver {
         }
     }
 
-    // MARK: - Tier 1: VISIONOS Client + Vetted VisitorData
+    func clearStreamCache() {
+        cache.removeAll()
+    }
+
+    // MARK: - Tier 1: VISIONOS Client (KR Seoul CDN) + Vetted VisitorData
 
     private func resolveViaVisionOS(videoId: String) async -> ResolvedAudioStream? {
         guard let token = await currentVisitorData(forceRefresh: false) else { return nil }
         if let first = await requestVisionOSPlayer(videoId: videoId, visitorData: token) {
-            // Fast path: skip last-byte round-trip once this session's token is vetted!
             if vettedToken == token {
                 return first
             }
@@ -131,7 +153,6 @@ actor StreamResolver {
                 markVetted(token)
                 return first
             }
-            // Walled token: replace once and verify
             if let fresh = await currentVisitorData(forceRefresh: true),
                let second = await requestVisionOSPlayer(videoId: videoId, visitorData: fresh),
                await verifyLastByte(second) {
@@ -168,19 +189,19 @@ actor StreamResolver {
                 "client": [
                     "clientName": "WEB",
                     "clientVersion": "2.20260903.01.00",
-                    "hl": "en",
-                    "gl": "US",
+                    "hl": "ko",
+                    "gl": "KR",
                 ]
             ]
         ]
         var req = URLRequest(url: url)
         req.httpMethod = "POST"
-        req.timeoutInterval = 6
+        req.timeoutInterval = 5.5
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
         req.setValue(browserUserAgent, forHTTPHeaderField: "User-Agent")
         req.httpBody = try? JSONSerialization.data(withJSONObject: body)
 
-        guard let (data, resp) = try? await URLSession.shared.data(for: req),
+        guard let (data, resp) = try? await session.data(for: req),
               let http = resp as? HTTPURLResponse, http.statusCode == 200,
               let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
               let rctx = root["responseContext"] as? [String: Any],
@@ -211,9 +232,9 @@ actor StreamResolver {
                 "client": [
                     "clientName": "VISIONOS",
                     "clientVersion": "1.02",
-                    "hl": "en",
-                    "gl": "US",
-                    "utcOffsetMinutes": 0,
+                    "hl": "ko",
+                    "gl": "KR",
+                    "utcOffsetMinutes": 540,
                     "visitorData": visitorData,
                     "clientScreen": "WATCH",
                     "platform": "MOBILE",
@@ -227,7 +248,7 @@ actor StreamResolver {
 
         var req = URLRequest(url: url)
         req.httpMethod = "POST"
-        req.timeoutInterval = 7
+        req.timeoutInterval = 6.5
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
         req.setValue(visionOSUserAgent, forHTTPHeaderField: "User-Agent")
         req.setValue("2", forHTTPHeaderField: "X-Goog-Api-Format-Version")
@@ -237,7 +258,7 @@ actor StreamResolver {
         req.setValue(visitorData, forHTTPHeaderField: "X-Goog-Visitor-Id")
         req.httpBody = try? JSONSerialization.data(withJSONObject: payload)
 
-        guard let (data, resp) = try? await URLSession.shared.data(for: req),
+        guard let (data, resp) = try? await session.data(for: req),
               let http = resp as? HTTPURLResponse, http.statusCode == 200,
               let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
               let ps = root["playabilityStatus"] as? [String: Any],
@@ -290,10 +311,10 @@ actor StreamResolver {
     private func verifyLastByte(_ stream: ResolvedAudioStream) async -> Bool {
         guard let clen = stream.contentLength, clen > 1024 else { return true }
         var req = URLRequest(url: stream.url)
-        req.timeoutInterval = 5
+        req.timeoutInterval = 4.5
         req.setValue(stream.userAgent, forHTTPHeaderField: "User-Agent")
         req.setValue("bytes=\(clen - 1)-\(clen - 1)", forHTTPHeaderField: "Range")
-        guard let (_, resp) = try? await URLSession.shared.data(for: req),
+        guard let (_, resp) = try? await session.data(for: req),
               let http = resp as? HTTPURLResponse else {
             return false
         }

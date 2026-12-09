@@ -1,10 +1,13 @@
 import SwiftUI
+import UIKit
 
 /// Immersive full-screen Now Playing & Synced Lyrics view calibrated for iPhone 17 Pro (402×874 pt).
 /// Features:
 /// - Cover Mode: Swipe-down dismiss, horizontal artwork swipe, 2-line FLO-style live synced lyric preview
-/// - Lyrics Mode: Fullscreen synced lyrics + Korean translation + collapsible Inline Sync Adjuster + Multi-Source Lyrics Picker
-/// - Queue Mode: Reorder-ready Up Next list with TrackActionSheet
+/// - Lyrics Mode: Immediate auto-scroll on enter, screen stay-awake while singing along, font scale,
+///   collapsible Inline Sync Adjuster, Multi-Source Apple Music/LRCLIB Lyrics Picker
+/// - Queue Mode: Swipe-to-delete, drag-to-reorder, clear upcoming queue
+/// - Clean 3-Icon Bottom Row (Lyrics · AirPlay · Queue) — EQ clutter removed!
 struct NowPlayingView: View {
     @ObservedObject var player: AudioPlayerManager
     @ObservedObject var library: LibraryStore
@@ -12,7 +15,6 @@ struct NowPlayingView: View {
     @Environment(\.dismiss) private var dismiss
 
     @State private var mode: Int = 0 // 0: 커버, 1: 가사, 2: 재생 목록
-    @State private var showEQ: Bool = false
     @State private var showSyncAdjuster: Bool = false
     @State private var showLyricsPicker: Bool = false
     @State private var actionTrack: Track?
@@ -24,77 +26,70 @@ struct NowPlayingView: View {
     private let speedChoices: [Float] = [0.75, 1.0, 1.25, 1.5, 2.0]
 
     var body: some View {
-        VStack(spacing: 0) {
-            if mode == 0 {
-                coverModeLayout
-            } else if mode == 1 {
-                lyricsModeLayout
-            } else {
-                queueModeLayout
+        ZStack(alignment: .bottom) {
+            VStack(spacing: 0) {
+                if mode == 0 {
+                    coverModeLayout
+                } else if mode == 1 {
+                    lyricsModeLayout
+                } else {
+                    queueModeLayout
+                }
+
+                // Ultra-Clean 3-Icon Apple Music Bottom Row: Lyrics · AirPlay · Queue (zero EQ clutter!)
+                HStack {
+                    Spacer()
+                    Button {
+                        KlangHaptics.selection()
+                        withAnimation(.easeInOut(duration: 0.2)) {
+                            mode = (mode == 1) ? 0 : 1
+                        }
+                    } label: {
+                        Image(systemName: mode == 1 ? "quote.bubble.fill" : "quote.bubble")
+                            .font(.system(size: 19, weight: .semibold))
+                            .foregroundStyle(mode == 1 ? .white : KlangTheme.textSecondary)
+                            .frame(width: 48, height: 40)
+                    }
+                    .buttonStyle(.plain)
+
+                    Spacer()
+
+                    AirPlayRouteButton()
+                        .frame(width: 48, height: 40)
+
+                    Spacer()
+
+                    Button {
+                        KlangHaptics.selection()
+                        withAnimation(.easeInOut(duration: 0.2)) {
+                            mode = (mode == 2) ? 0 : 2
+                        }
+                    } label: {
+                        Image(systemName: "list.bullet")
+                            .font(.system(size: 19, weight: .semibold))
+                            .foregroundStyle(mode == 2 ? .white : KlangTheme.textSecondary)
+                            .frame(width: 48, height: 40)
+                    }
+                    .buttonStyle(.plain)
+                    Spacer()
+                }
+                .padding(.top, 4)
+                .padding(.bottom, 10)
             }
 
-            // Minimalist 4-Icon Apple Music Bottom Row: Lyrics · EQ · AirPlay · Queue
-            HStack {
-                Spacer()
-                Button {
-                    KlangHaptics.selection()
-                    withAnimation(.easeInOut(duration: 0.2)) {
-                        mode = (mode == 1) ? 0 : 1
-                    }
-                } label: {
-                    Image(systemName: mode == 1 ? "quote.bubble.fill" : "quote.bubble")
-                        .font(.system(size: 19, weight: .semibold))
-                        .foregroundStyle(mode == 1 ? .white : KlangTheme.textSecondary)
-                        .frame(width: 44, height: 40)
-                }
-                .buttonStyle(.plain)
-
-                Spacer()
-
-                Button {
-                    KlangHaptics.light()
-                    showEQ = true
-                } label: {
-                    Image(systemName: "slider.vertical.3")
-                        .font(.system(size: 19, weight: .semibold))
-                        .foregroundStyle(player.dsp.enabled ? KlangTheme.accent : KlangTheme.textSecondary)
-                        .frame(width: 44, height: 40)
-                }
-                .buttonStyle(.plain)
-
-                Spacer()
-
-                AirPlayRouteButton()
-                    .frame(width: 44, height: 40)
-
-                Spacer()
-
-                Button {
-                    KlangHaptics.selection()
-                    withAnimation(.easeInOut(duration: 0.2)) {
-                        mode = (mode == 2) ? 0 : 2
-                    }
-                } label: {
-                    Image(systemName: "list.bullet")
-                        .font(.system(size: 19, weight: .semibold))
-                        .foregroundStyle(mode == 2 ? .white : KlangTheme.textSecondary)
-                        .frame(width: 44, height: 40)
-                }
-                .buttonStyle(.plain)
-                Spacer()
-            }
-            .padding(.top, 4)
-            .padding(.bottom, 10)
+            ToastOverlayView()
+                .padding(.bottom, 64)
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .offset(y: max(0, dismissDragY))
         .background {
             ambientBackdrop
         }
-        .sheet(isPresented: $showEQ) {
-            EqualizerSheet(dsp: player.dsp)
-                .presentationDetents([.fraction(0.72), .large])
-                .presentationDragIndicator(.visible)
+        .onAppear { updateIdleTimer() }
+        .onChange(of: mode) { _ in updateIdleTimer() }
+        .onChange(of: player.isPlaying) { _ in updateIdleTimer() }
+        .onDisappear {
+            UIApplication.shared.isIdleTimerDisabled = false
         }
         .sheet(isPresented: $showLyricsPicker) {
             LyricsPickerSheet(player: player)
@@ -106,6 +101,11 @@ struct NowPlayingView: View {
                 .presentationDetents([.fraction(0.56), .medium])
                 .presentationDragIndicator(.visible)
         }
+    }
+
+    private func updateIdleTimer() {
+        // Keep iPhone screen awake while viewing Fullscreen Lyrics during active playback!
+        UIApplication.shared.isIdleTimerDisabled = (mode == 1 && player.isPlaying)
     }
 
     private var ambientBackdrop: some View {
@@ -296,7 +296,12 @@ struct NowPlayingView: View {
                         Spacer(minLength: 8)
                         Button {
                             KlangHaptics.medium()
+                            let willLike = !library.isLiked(track)
                             library.toggleLike(track)
+                            ToastManager.shared.show(
+                                willLike ? "좋아요한 곡에 추가했습니다" : "좋아요를 취소했습니다",
+                                icon: willLike ? "heart.fill" : "heart.slash"
+                            )
                         } label: {
                             let liked = library.isLiked(track)
                             Image(systemName: liked ? "heart.fill" : "heart")
@@ -422,10 +427,11 @@ struct NowPlayingView: View {
         }
     }
 
-    // MARK: - Mode 1: Fullscreen Synced Lyrics + Inline Sync Adjuster + Candidate Picker
+    // MARK: - Mode 1: Fullscreen Synced Lyrics + Immediate Auto-Scroll + Inline Sync + Candidate Picker
 
     private var lyricsModeLayout: some View {
-        VStack(spacing: 0) {
+        let scale = player.lyricFontScale
+        return VStack(spacing: 0) {
             if let track = player.currentTrack {
                 HStack(spacing: 10) {
                     ArtworkImage(url: track.highResArtworkURL, size: 40, cornerRadius: 8)
@@ -467,14 +473,14 @@ struct NowPlayingView: View {
                                     } label: {
                                         VStack(alignment: .leading, spacing: 5) {
                                             Text(line.text)
-                                                .font(.system(size: isCurrent ? 25 : 19, weight: isCurrent ? .heavy : .bold))
+                                                .font(.system(size: (isCurrent ? 25 : 19) * scale, weight: isCurrent ? .heavy : .bold))
                                                 .foregroundStyle(isCurrent ? .white : Color.white.opacity(0.32))
                                                 .shadow(color: isCurrent ? .white.opacity(0.2) : .clear, radius: 8)
                                             if player.showLyricsTranslation,
                                                idx < player.translatedLines.count,
                                                !player.translatedLines[idx].isEmpty {
                                                 Text(player.translatedLines[idx])
-                                                    .font(.system(size: isCurrent ? 15 : 13, weight: .semibold))
+                                                    .font(.system(size: (isCurrent ? 15 : 13) * scale, weight: .semibold))
                                                     .foregroundStyle(isCurrent ? KlangTheme.accent.opacity(0.95) : Color.white.opacity(0.26))
                                             }
                                         }
@@ -488,9 +494,16 @@ struct NowPlayingView: View {
                             }
                             .padding(.horizontal, 24)
                         }
+                        .onAppear {
+                            if let activeIdx {
+                                DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) {
+                                    proxy.scrollTo(activeIdx, anchor: .center)
+                                }
+                            }
+                        }
                         .onChange(of: activeIdx) { newIdx in
                             if let newIdx {
-                                withAnimation(.easeInOut(duration: 0.35)) {
+                                withAnimation(.easeInOut(duration: 0.32)) {
                                     proxy.scrollTo(newIdx, anchor: .center)
                                 }
                             }
@@ -499,7 +512,7 @@ struct NowPlayingView: View {
                 } else if let plain = player.selectedLyrics?.plainText, !plain.isEmpty {
                     ScrollView {
                         Text(plain)
-                            .font(.system(size: 18, weight: .semibold))
+                            .font(.system(size: 18 * scale, weight: .semibold))
                             .foregroundStyle(.white.opacity(0.86))
                             .lineSpacing(10)
                             .frame(maxWidth: .infinity, alignment: .leading)
@@ -563,7 +576,7 @@ struct NowPlayingView: View {
                 .transition(.move(edge: .bottom).combined(with: .opacity))
             }
 
-            // Clean 1-Row Lyrics Utility Bar: [한글 번역] · [싱크] · [가사 선택] + Play/Pause
+            // Clean 1-Row Lyrics Utility Bar: [번역] · [싱크] · [가사 선택] + Play/Pause
             HStack(spacing: 7) {
                 if let lyr = player.selectedLyrics, lyr.needsKoreanTranslation {
                     Button {
@@ -672,7 +685,7 @@ struct NowPlayingView: View {
         .buttonStyle(.plain)
     }
 
-    // MARK: - Mode 2: Up Next Queue
+    // MARK: - Mode 2: Interactive Up Next Queue (Swipe Delete + Drag Reorder + Clear!)
 
     private var queueModeLayout: some View {
         VStack(spacing: 0) {
@@ -683,39 +696,62 @@ struct NowPlayingView: View {
                         Text("다음 재생 목록")
                             .font(.system(size: 15, weight: .bold))
                             .foregroundStyle(.white)
-                        Text("\(player.queue.count)곡")
-                            .font(.system(size: 12, weight: .medium))
+                        Text("\(player.queue.count)곡 · 스와이프 삭제 · 길게 눌러 순서 변경")
+                            .font(.system(size: 11.5, weight: .medium))
                             .foregroundStyle(KlangTheme.textSecondary)
+                            .lineLimit(1)
                     }
                     Spacer()
-                    moreMenu
+                    if player.queue.count > 1 {
+                        Button("비우기") {
+                            KlangHaptics.light()
+                            player.clearUpcomingQueue()
+                            ToastManager.shared.show("다음 재생 목록을 비웠습니다", icon: "trash")
+                        }
+                        .font(.system(size: 12, weight: .bold))
+                        .foregroundStyle(KlangTheme.textSecondary)
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 6)
+                        .background(Capsule().fill(Color.white.opacity(0.10)))
+                        .buttonStyle(.plain)
+                    }
                 }
                 .padding(.horizontal, 20)
                 .padding(.top, 12)
                 .padding(.bottom, 10)
             }
 
-            ScrollView {
-                LazyVStack(spacing: 0) {
-                    ForEach(Array(player.queue.enumerated()), id: \.element.videoId) { idx, track in
-                        TrackRow(
-                            track: track,
-                            isCurrent: idx == player.currentIndex,
-                            isPlaying: player.isPlaying,
-                            isLiked: library.isLiked(track),
-                            playlists: library.playlists,
-                            showDivider: idx < player.queue.count - 1,
-                            onTap: { player.playAt(index: idx) },
-                            onPlayNext: { player.playNext(track) },
-                            onAddToQueue: { player.appendToQueue(track) },
-                            onToggleLike: { library.toggleLike(track) },
-                            onAddToPlaylist: { pid in library.addTrack(track, toPlaylist: pid) },
-                            onMore: { actionTrack = track }
-                        )
+            List {
+                ForEach(Array(player.queue.enumerated()), id: \.element.videoId) { idx, track in
+                    TrackRow(
+                        track: track,
+                        isCurrent: idx == player.currentIndex,
+                        isPlaying: player.isPlaying,
+                        isLiked: library.isLiked(track),
+                        playlists: library.playlists,
+                        showDivider: idx < player.queue.count - 1,
+                        onTap: { player.playAt(index: idx) },
+                        onPlayNext: { player.playNext(track) },
+                        onAddToQueue: { player.appendToQueue(track) },
+                        onToggleLike: { library.toggleLike(track) },
+                        onAddToPlaylist: { pid in library.addTrack(track, toPlaylist: pid) },
+                        onMore: { actionTrack = track }
+                    )
+                    .listRowInsets(EdgeInsets())
+                    .listRowBackground(Color.clear)
+                    .listRowSeparator(.hidden)
+                }
+                .onDelete { offsets in
+                    for idx in offsets.sorted(by: >) {
+                        player.removeFromQueue(at: idx)
                     }
                 }
-                .padding(.vertical, 4)
+                .onMove { source, destination in
+                    player.moveQueueItems(from: source, to: destination)
+                }
             }
+            .listStyle(.plain)
+            .scrollContentBackground(.hidden)
         }
     }
 
@@ -724,7 +760,13 @@ struct NowPlayingView: View {
             if let track = player.currentTrack {
                 let isSaved = offline.isDownloaded(track.videoId)
                 Button {
-                    if isSaved { offline.delete(videoId: track.videoId) } else { offline.download(track) }
+                    if isSaved {
+                        offline.delete(videoId: track.videoId)
+                        ToastManager.shared.show("오프라인 저장 파일을 삭제했습니다", icon: "trash")
+                    } else {
+                        offline.download(track)
+                        ToastManager.shared.show("오프라인 저장을 시작합니다", icon: "arrow.down.circle.fill")
+                    }
                 } label: {
                     Label(isSaved ? "오프라인 저장 삭제" : "오프라인 저장", systemImage: isSaved ? "trash" : "arrow.down.circle")
                 }
@@ -732,7 +774,10 @@ struct NowPlayingView: View {
                 if !library.playlists.isEmpty {
                     Menu {
                         ForEach(library.playlists) { pl in
-                            Button(pl.name) { library.addTrack(track, toPlaylist: pl.id) }
+                            Button(pl.name) {
+                                library.addTrack(track, toPlaylist: pl.id)
+                                ToastManager.shared.show("'\(pl.name)'에 추가했습니다", icon: "checkmark.circle.fill")
+                            }
                         }
                     } label: {
                         Label("플레이리스트에 담기", systemImage: "plus.rectangle.on.folder")
@@ -750,6 +795,7 @@ struct NowPlayingView: View {
                 ForEach(speedChoices, id: \.self) { rate in
                     Button {
                         player.setPlaybackRate(rate)
+                        ToastManager.shared.show("재생 속도 \(String(format: "%.2gx", rate))", icon: "gauge.with.needle")
                     } label: {
                         let txt = String(format: "%.2gx", rate)
                         if abs(player.playbackRate - rate) < 0.01 {
@@ -765,12 +811,21 @@ struct NowPlayingView: View {
 
             Menu {
                 ForEach([15, 30, 45, 60], id: \.self) { mins in
-                    Button("\(mins)분 후 종료") { player.setSleepTimer(minutes: mins) }
+                    Button("\(mins)분 후 종료") {
+                        player.setSleepTimer(minutes: mins)
+                        ToastManager.shared.show("\(mins)분 후 재생을 종료합니다", icon: "moon.zzz")
+                    }
                 }
-                Button("이 곡 끝나면 종료") { player.setSleepAtEndOfTrack() }
+                Button("이 곡 끝나면 종료") {
+                    player.setSleepAtEndOfTrack()
+                    ToastManager.shared.show("이 곡이 끝나면 재생을 종료합니다", icon: "moon.zzz")
+                }
                 if player.sleepTimerBadgeText != nil {
                     Divider()
-                    Button("타이머 끄기", role: .destructive) { player.cancelSleepTimer() }
+                    Button("타이머 끄기", role: .destructive) {
+                        player.cancelSleepTimer()
+                        ToastManager.shared.show("수면 타이머를 껐습니다", icon: "moon.zzz")
+                    }
                 }
             } label: {
                 Label("수면 타이머", systemImage: "moon.zzz")
@@ -787,7 +842,7 @@ struct NowPlayingView: View {
     private func activeLyricIndex(lines: [LyricLine], time: Double) -> Int? {
         var found: Int?
         for (idx, line) in lines.enumerated() {
-            if line.timeSeconds <= time + 0.15 {
+            if line.timeSeconds <= time + 0.12 {
                 found = idx
             } else {
                 break

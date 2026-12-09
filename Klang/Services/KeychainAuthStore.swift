@@ -1,6 +1,7 @@
 import CryptoKit
 import Foundation
 import Security
+import WebKit
 
 /// Stores Google / YouTube Music session cookies securely in iOS Keychain
 /// and generates authenticated `SAPISIDHASH` headers for InnerTube requests.
@@ -41,6 +42,10 @@ final class KeychainAuthStore: ObservableObject {
         deleteKeychain(account: hintAccount)
         accountHint = ""
         isSignedIn = false
+
+        // Clear WKWebView cookies so signing in again allows switching Google accounts cleanly
+        let dataTypes: Set<String> = [WKWebsiteDataTypeCookies, WKWebsiteDataTypeSessionStorage, WKWebsiteDataTypeLocalStorage]
+        WKWebsiteDataStore.default().removeData(ofTypes: dataTypes, modifiedSince: .distantPast) {}
     }
 
     nonisolated func authHeadersSnapshot() -> (cookie: String, authorization: String)? {

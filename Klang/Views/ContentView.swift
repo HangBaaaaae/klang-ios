@@ -1,32 +1,44 @@
 import SwiftUI
 
 /// Native-precision root container calibrated for iPhone 17 Pro (402×874 pt, 120Hz ProMotion).
-/// Keeps all 3 tabs alive in memory (zero lost scroll or search state) and anchors a unified
-/// Obsidian MiniPlayer + 3-Tab Dock cleanly inside the exact system safe area.
+/// Keeps all 3 tabs alive in memory (zero lost scroll or search state), supports native tab re-tap
+/// to scroll-to-top / pop-to-root, hosts floating dark-glass Toast notifications, and anchors
+/// the unified Obsidian MiniPlayer + 3-Tab Dock cleanly inside the exact system safe area.
 struct ContentView: View {
     @StateObject private var library = LibraryStore()
     @StateObject private var player = AudioPlayerManager()
 
     @State private var selectedTab: Int = 0
+    @State private var homeReselectTrigger: Int = 0
+    @State private var libraryReselectTrigger: Int = 0
     @State private var showNowPlaying: Bool = false
-    @State private var showEQ: Bool = false
+    @State private var showSettings: Bool = false
 
     var body: some View {
         ZStack {
             KlangTheme.canvas.ignoresSafeArea()
 
-            // Keep all 3 tabs alive in ZStack so switching tabs never loses search/scroll state
-            HomeView(player: player, library: library, onOpenEQ: { showEQ = true })
-                .opacity(selectedTab == 0 ? 1 : 0)
-                .allowsHitTesting(selectedTab == 0)
+            HomeView(
+                player: player,
+                library: library,
+                reselectTrigger: homeReselectTrigger,
+                onOpenSettings: { showSettings = true }
+            )
+            .opacity(selectedTab == 0 ? 1 : 0)
+            .allowsHitTesting(selectedTab == 0)
 
             SearchView(player: player, library: library)
                 .opacity(selectedTab == 1 ? 1 : 0)
                 .allowsHitTesting(selectedTab == 1)
 
-            LibraryView(player: player, library: library)
-                .opacity(selectedTab == 2 ? 1 : 0)
-                .allowsHitTesting(selectedTab == 2)
+            LibraryView(
+                player: player,
+                library: library,
+                reselectTrigger: libraryReselectTrigger,
+                onOpenSettings: { showSettings = true }
+            )
+            .opacity(selectedTab == 2 ? 1 : 0)
+            .allowsHitTesting(selectedTab == 2)
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .safeAreaInset(edge: .bottom, spacing: 0) {
@@ -39,15 +51,17 @@ struct ContentView: View {
         .fullScreenCover(isPresented: $showNowPlaying) {
             NowPlayingView(player: player, library: library)
         }
-        .sheet(isPresented: $showEQ) {
-            EqualizerSheet(dsp: player.dsp)
-                .presentationDetents([.fraction(0.72), .large])
+        .sheet(isPresented: $showSettings) {
+            SettingsSheet(player: player, library: library)
+                .presentationDetents([.fraction(0.78), .large])
                 .presentationDragIndicator(.visible)
         }
     }
 
     private var bottomDock: some View {
         VStack(spacing: 8) {
+            ToastOverlayView()
+
             if player.currentTrack != nil {
                 MiniPlayerBar(player: player) {
                     showNowPlaying = true
@@ -79,8 +93,11 @@ struct ContentView: View {
     private func tabButton(index: Int, title: String, activeIcon: String, inactiveIcon: String) -> some View {
         let active = selectedTab == index
         return Button {
-            if selectedTab != index {
-                KlangHaptics.selection()
+            KlangHaptics.selection()
+            if selectedTab == index {
+                if index == 0 { homeReselectTrigger += 1 }
+                if index == 2 { libraryReselectTrigger += 1 }
+            } else {
                 selectedTab = index
             }
         } label: {

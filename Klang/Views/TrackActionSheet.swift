@@ -1,11 +1,13 @@
 import SwiftUI
 
 /// Korean-music-app style spacious bottom sheet for track `⋯` actions.
-/// Replaces cramped system menus with instant thumb-friendly actions and inline playlist picker.
+/// Includes crisp Toast feedback, inline playlist picker, and optional remove-from-playlist action.
 struct TrackActionSheet: View {
     let track: Track
     @ObservedObject var player: AudioPlayerManager
     @ObservedObject var library: LibraryStore
+    var onRemoveFromPlaylist: (() -> Void)? = nil
+
     @ObservedObject private var offline = OfflineDownloadManager.shared
     @Environment(\.dismiss) private var dismiss
 
@@ -45,7 +47,12 @@ struct TrackActionSheet: View {
 
                 Button {
                     KlangHaptics.medium()
+                    let willLike = !isLiked
                     library.toggleLike(track)
+                    ToastManager.shared.show(
+                        willLike ? "좋아요한 곡에 추가했습니다" : "좋아요를 취소했습니다",
+                        icon: willLike ? "heart.fill" : "heart.slash"
+                    )
                 } label: {
                     Image(systemName: isLiked ? "heart.fill" : "heart")
                         .font(.system(size: 20, weight: .semibold))
@@ -82,6 +89,7 @@ struct TrackActionSheet: View {
                 guard !name.isEmpty else { return }
                 library.createPlaylist(name: name, initialTrack: track)
                 KlangHaptics.medium()
+                ToastManager.shared.show("'\(name)'에 곡을 담았습니다", icon: "plus.rectangle.on.folder")
                 dismiss()
             }
         }
@@ -96,6 +104,7 @@ struct TrackActionSheet: View {
             ) {
                 KlangHaptics.light()
                 player.playNext(track)
+                ToastManager.shared.show("바로 다음에 재생됩니다", icon: "text.insert")
                 dismiss()
             }
 
@@ -106,6 +115,7 @@ struct TrackActionSheet: View {
             ) {
                 KlangHaptics.light()
                 player.appendToQueue(track)
+                ToastManager.shared.show("재생 목록 끝에 추가했습니다", icon: "text.append")
                 dismiss()
             }
 
@@ -123,17 +133,33 @@ struct TrackActionSheet: View {
 
             actionRow(
                 icon: isDownloaded ? "trash" : (isDownloading ? "arrow.down.circle.dotted" : "arrow.down.circle"),
-                title: isDownloaded ? "오프라인 저장 삭제" : (isDownloading ? "오프라인 저장 중..." : "오프라인 저장"),
+                title: isDownloaded ? "오프라인 저장 삭제" : (isDownloading ? "오프라인 저장 대기 중..." : "오프라인 저장"),
                 subtitle: isDownloaded ? "기기에 저장된 음원 파일 삭제" : "데이터 없이 비행기 모드에서도 재생",
                 accentTint: isDownloaded ? Color(red: 1.0, green: 0.45, blue: 0.48) : (isDownloading ? KlangTheme.accent : nil)
             ) {
                 KlangHaptics.light()
                 if isDownloaded {
                     offline.delete(videoId: track.videoId)
+                    ToastManager.shared.show("오프라인 저장 파일을 삭제했습니다", icon: "trash")
                 } else if !isDownloading {
                     offline.download(track)
+                    ToastManager.shared.show("오프라인 저장을 시작합니다", icon: "arrow.down.circle.fill")
                 }
                 dismiss()
+            }
+
+            if let onRemoveFromPlaylist {
+                actionRow(
+                    icon: "minus.circle",
+                    title: "이 플레이리스트에서 제거",
+                    subtitle: "현재 플레이리스트에서만 곡을 뺍니다",
+                    accentTint: Color(red: 1.0, green: 0.45, blue: 0.48)
+                ) {
+                    KlangHaptics.light()
+                    onRemoveFromPlaylist()
+                    ToastManager.shared.show("플레이리스트에서 제거했습니다", icon: "minus.circle")
+                    dismiss()
+                }
             }
         }
         .padding(.top, 8)
@@ -206,6 +232,7 @@ struct TrackActionSheet: View {
                             Button {
                                 KlangHaptics.medium()
                                 library.addTrack(track, toPlaylist: pl.id)
+                                ToastManager.shared.show("'\(pl.name)'에 추가했습니다", icon: "checkmark.circle.fill")
                                 dismiss()
                             } label: {
                                 HStack(spacing: 13) {

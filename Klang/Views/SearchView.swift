@@ -12,7 +12,10 @@ struct SearchView: View {
     @State private var isSearching: Bool = false
     @State private var errorMsg: String?
     @State private var suggestTask: Task<Void, Never>?
+    @State private var searchTask: Task<Void, Never>?
     @State private var actionTrack: Track?
+
+    private let quickDiscoveryTags = ["아이유", "에스파", "데이식스", "로제", "지드래곤", "아일릿", "QWER", "뉴진스"]
 
     var body: some View {
         NavigationStack {
@@ -36,7 +39,7 @@ struct SearchView: View {
                         .submitLabel(.search)
                         .autocorrectionDisabled()
                         .onSubmit {
-                            Task { await runSearch(query) }
+                            triggerSearch(query)
                         }
                         .onChange(of: query) { newVal in
                             suggestTask?.cancel()
@@ -56,10 +59,12 @@ struct SearchView: View {
 
                     if !query.isEmpty {
                         Button {
+                            searchTask?.cancel()
                             query = ""
                             suggestions = []
                             results = []
                             errorMsg = nil
+                            isSearching = false
                         } label: {
                             Image(systemName: "xmark.circle.fill")
                                 .foregroundStyle(KlangTheme.textMuted)
@@ -90,7 +95,7 @@ struct SearchView: View {
                                 KlangHaptics.selection()
                                 filterMode = mode
                                 if !query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                                    Task { await runSearch(query) }
+                                    triggerSearch(query)
                                 }
                             } label: {
                                 Text(mode.rawValue)
@@ -114,32 +119,64 @@ struct SearchView: View {
                 }
                 .padding(.bottom, 10)
 
-                // Recent Search Pills (only when user has searched before)
+                // Recent Search Pills with Individual Delete (×) & Clear All
                 if !recentQueries.isEmpty && results.isEmpty {
-                    ScrollView(.horizontal, showsIndicators: false) {
-                        HStack(spacing: 8) {
-                            ForEach(recentQueries, id: \.self) { term in
-                                Button {
-                                    query = term
-                                    Task { await runSearch(term) }
-                                } label: {
-                                    Text(term)
-                                        .font(.system(size: 13, weight: .semibold))
-                                        .foregroundStyle(KlangTheme.textPrimary)
-                                        .padding(.horizontal, 13)
-                                        .padding(.vertical, 7)
-                                        .background(
-                                            Capsule()
-                                                .fill(KlangTheme.surface)
-                                                .overlay(Capsule().stroke(KlangTheme.hairline, lineWidth: 0.8))
-                                        )
-                                }
-                                .buttonStyle(.plain)
+                    VStack(alignment: .leading, spacing: 8) {
+                        HStack {
+                            Text("최근 검색어")
+                                .font(.system(size: 12, weight: .bold))
+                                .foregroundStyle(KlangTheme.textMuted)
+                            Spacer()
+                            Button("전체 삭제") {
+                                KlangHaptics.light()
+                                recentQueries.removeAll()
+                                UserDefaults.standard.removeObject(forKey: "klang_recent_queries")
                             }
+                            .font(.system(size: 12, weight: .semibold))
+                            .foregroundStyle(KlangTheme.textSecondary)
+                            .buttonStyle(.plain)
                         }
                         .padding(.horizontal, 20)
-                        .padding(.bottom, 8)
+
+                        ScrollView(.horizontal, showsIndicators: false) {
+                            HStack(spacing: 8) {
+                                ForEach(recentQueries, id: \.self) { term in
+                                    HStack(spacing: 5) {
+                                        Button {
+                                            query = term
+                                            triggerSearch(term)
+                                        } label: {
+                                            Text(term)
+                                                .font(.system(size: 13, weight: .semibold))
+                                                .foregroundStyle(KlangTheme.textPrimary)
+                                        }
+                                        .buttonStyle(.plain)
+
+                                        Button {
+                                            KlangHaptics.selection()
+                                            removeRecentQuery(term)
+                                        } label: {
+                                            Image(systemName: "xmark")
+                                                .font(.system(size: 9, weight: .bold))
+                                                .foregroundStyle(KlangTheme.textMuted)
+                                                .frame(width: 16, height: 16)
+                                        }
+                                        .buttonStyle(.plain)
+                                    }
+                                    .padding(.leading, 13)
+                                    .padding(.trailing, 8)
+                                    .padding(.vertical, 7)
+                                    .background(
+                                        Capsule()
+                                            .fill(KlangTheme.surface)
+                                            .overlay(Capsule().stroke(KlangTheme.hairline, lineWidth: 0.8))
+                                    )
+                                }
+                            }
+                            .padding(.horizontal, 20)
+                        }
                     }
+                    .padding(.bottom, 8)
                 }
 
                 ScrollView {
@@ -148,7 +185,7 @@ struct SearchView: View {
                             ForEach(suggestions, id: \.self) { item in
                                 Button {
                                     query = item
-                                    Task { await runSearch(item) }
+                                    triggerSearch(item)
                                 } label: {
                                     HStack(spacing: 11) {
                                         Image(systemName: "magnifyingglass")
@@ -195,34 +232,71 @@ struct SearchView: View {
                                         isLiked: library.isLiked(track),
                                         playlists: library.playlists,
                                         showDivider: idx < results.count - 1,
-                                        onTap: { player.play(track: track, inList: results) },
+                                        onTap: {
+                                            dismissKeyboard()
+                                            player.play(track: track, inList: results)
+                                        },
                                         onPlayNext: { player.playNext(track) },
                                         onAddToQueue: { player.appendToQueue(track) },
                                         onToggleLike: { library.toggleLike(track) },
                                         onAddToPlaylist: { pid in library.addTrack(track, toPlaylist: pid) },
-                                        onMore: { actionTrack = track }
+                                        onMore: {
+                                            dismissKeyboard()
+                                            actionTrack = track
+                                        }
                                     )
                                 }
                             }
-                        } else if query.isEmpty && recentQueries.isEmpty {
-                            VStack(spacing: 10) {
-                                Image(systemName: "magnifyingglass")
-                                    .font(.system(size: 28))
-                                    .foregroundStyle(KlangTheme.textMuted)
-                                Text("곡이나 아티스트를 검색하세요")
-                                    .font(.system(size: 14, weight: .medium))
+                        } else if query.isEmpty {
+                            VStack(alignment: .leading, spacing: 14) {
+                                Text("인기 검색 키워드")
+                                    .font(.system(size: 14, weight: .bold))
                                     .foregroundStyle(KlangTheme.textSecondary)
+                                    .padding(.horizontal, 20)
+                                    .padding(.top, 18)
+
+                                LazyVGrid(
+                                    columns: [GridItem(.adaptive(minimum: 82), spacing: 8)],
+                                    alignment: .leading,
+                                    spacing: 8
+                                ) {
+                                    ForEach(quickDiscoveryTags, id: \.self) { tag in
+                                        Button {
+                                            KlangHaptics.selection()
+                                            query = tag
+                                            triggerSearch(tag)
+                                        } label: {
+                                            Text(tag)
+                                                .font(.system(size: 13, weight: .semibold))
+                                                .foregroundStyle(.white)
+                                                .frame(maxWidth: .infinity)
+                                                .padding(.vertical, 10)
+                                                .background(
+                                                    RoundedRectangle(cornerRadius: 11, style: .continuous)
+                                                        .fill(KlangTheme.surface)
+                                                        .overlay(
+                                                            RoundedRectangle(cornerRadius: 11, style: .continuous)
+                                                                .stroke(KlangTheme.hairline, lineWidth: 0.7)
+                                                        )
+                                                )
+                                        }
+                                        .buttonStyle(.plain)
+                                    }
+                                }
+                                .padding(.horizontal, 20)
+
                                 Text("기본 '공식 음원' 필터가 일본판·커버·MR을 자동 제외합니다")
                                     .font(.system(size: 12, weight: .regular))
                                     .foregroundStyle(KlangTheme.textMuted)
+                                    .padding(.horizontal, 20)
+                                    .padding(.top, 6)
                             }
-                            .frame(maxWidth: .infinity)
-                            .padding(.top, 80)
                         }
 
                         Spacer(minLength: 16)
                     }
                 }
+                .scrollDismissesKeyboard(.immediately)
             }
             .background(KlangTheme.canvas.ignoresSafeArea())
             .toolbar(.hidden, for: .navigationBar)
@@ -231,6 +305,14 @@ struct SearchView: View {
                     .presentationDetents([.fraction(0.56), .medium])
                     .presentationDragIndicator(.visible)
             }
+        }
+    }
+
+    private func triggerSearch(_ term: String) {
+        searchTask?.cancel()
+        dismissKeyboard()
+        searchTask = Task {
+            await runSearch(term)
         }
     }
 
@@ -244,15 +326,25 @@ struct SearchView: View {
         let activeMode = filterMode
         do {
             let found = try await InnertubeService.shared.searchSongs(query: trimmed, mode: activeMode)
-            guard activeMode == filterMode else { return }
+            guard !Task.isCancelled, activeMode == filterMode else { return }
             results = found
             if found.isEmpty {
                 errorMsg = "검색 결과가 없습니다."
+            } else {
+                // Prefetch top 3 search results immediately so tapping #1-#3 starts with 0ms resolve!
+                let topIds = Array(found.prefix(3).map(\.videoId))
+                Task.detached(priority: .utility) {
+                    await StreamResolver.shared.prefetch(videoIds: topIds, limit: 3)
+                }
             }
         } catch {
-            errorMsg = "검색 중 오류가 발생했습니다."
+            if !Task.isCancelled {
+                errorMsg = "검색 중 오류가 발생했습니다."
+            }
         }
-        isSearching = false
+        if !Task.isCancelled {
+            isSearching = false
+        }
     }
 
     private func saveRecentQuery(_ q: String) {
@@ -262,5 +354,14 @@ struct SearchView: View {
             recentQueries = Array(recentQueries.prefix(8))
         }
         UserDefaults.standard.set(recentQueries, forKey: "klang_recent_queries")
+    }
+
+    private func removeRecentQuery(_ q: String) {
+        recentQueries.removeAll { $0 == q }
+        UserDefaults.standard.set(recentQueries, forKey: "klang_recent_queries")
+    }
+
+    private func dismissKeyboard() {
+        UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder), to: nil, from: nil, for: nil)
     }
 }

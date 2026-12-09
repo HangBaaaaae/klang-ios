@@ -1,17 +1,23 @@
 import Foundation
 
-/// Manages offline M4A track downloads so saved songs play with zero cellular data
-/// (and still pass cleanly through Klang's 64-bit C99 Studio DSP).
+/// Manages offline M4A track downloads with a concurrency-limited queue (max 2 concurrent)
+/// so batch-downloading large playlists never triggers rate-limits or device heat.
 @MainActor
 final class OfflineDownloadManager: ObservableObject {
     static let shared = OfflineDownloadManager()
 
     @Published private(set) var downloadedTracks: [Track] = []
     @Published private(set) var activeDownloads: Set<String> = []
+    @Published private(set) var pendingQueue: [Track] = []
     @Published private(set) var totalBytes: Int64 = 0
 
+    private let maxConcurrent = 2
     private let folderURL: URL
     private let indexURL: URL
+
+    var totalInProgressCount: Int {
+        activeDownloads.count + pendingQueue.count
+    }
 
     private init() {
         let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first!
@@ -34,37 +40,61 @@ final class OfflineDownloadManager: ObservableObject {
     }
 
     func isDownloading(_ videoId: String) -> Bool {
-        activeDownloads.contains(videoId)
+        activeDownloads.contains(videoId) || pendingQueue.contains { $0.videoId == videoId }
     }
 
     func download(_ track: Track) {
-        guard !isDownloaded(track.videoId), !activeDownloads.contains(track.videoId) else { return }
-        activeDownloads.insert(track.videoId)
+        guard !isDownloaded(track.videoId), !isDownloading(track.videoId) else { return }
+        pendingQueue.append(track)
+        drainQueue()
+    }
 
-        Task {
-            defer {
-                activeDownloads.remove(track.videoId)
+    @discardableResult
+    func downloadAll(_ tracks: [Track]) -> Int {
+        var added = 0
+        for track in tracks {
+            if !isDownloaded(track.videoId) && !isDownloading(track.videoId) {
+                pendingQueue.append(track)
+                added += 1
             }
-            do {
-                let resolved = try await StreamResolver.shared.resolveAudio(videoId: track.videoId)
-                var req = URLRequest(url: resolved.url)
-                req.setValue(resolved.userAgent, forHTTPHeaderField: "User-Agent")
-                let (tempURL, resp) = try await URLSession.shared.download(for: req)
-                if let http = resp as? HTTPURLResponse, !(200...299).contains(http.statusCode) {
-                    return
-                }
-                let dest = folderURL.appendingPathComponent("\(track.videoId).m4a")
-                if FileManager.default.fileExists(atPath: dest.path) {
-                    try? FileManager.default.removeItem(at: dest)
-                }
-                try FileManager.default.moveItem(at: tempURL, to: dest)
+        }
+        drainQueue()
+        return added
+    }
 
-                downloadedTracks.removeAll { $0.videoId == track.videoId }
-                downloadedTracks.insert(track, at: 0)
-                saveIndex()
-                recalcStorage()
-            } catch {
-                await StreamResolver.shared.invalidate(videoId: track.videoId)
+    private func drainQueue() {
+        while activeDownloads.count < maxConcurrent, !pendingQueue.isEmpty {
+            let track = pendingQueue.removeFirst()
+            if isDownloaded(track.videoId) { continue }
+            activeDownloads.insert(track.videoId)
+
+            Task {
+                defer {
+                    activeDownloads.remove(track.videoId)
+                    drainQueue()
+                }
+                do {
+                    let resolved = try await StreamResolver.shared.resolveAudio(videoId: track.videoId)
+                    var req = URLRequest(url: resolved.url)
+                    req.setValue(resolved.userAgent, forHTTPHeaderField: "User-Agent")
+                    let (tempURL, resp) = try await URLSession.shared.download(for: req)
+                    if let http = resp as? HTTPURLResponse, !(200...299).contains(http.statusCode) {
+                        throw URLError(.badServerResponse)
+                    }
+                    let dest = folderURL.appendingPathComponent("\(track.videoId).m4a")
+                    if FileManager.default.fileExists(atPath: dest.path) {
+                        try? FileManager.default.removeItem(at: dest)
+                    }
+                    try FileManager.default.moveItem(at: tempURL, to: dest)
+
+                    downloadedTracks.removeAll { $0.videoId == track.videoId }
+                    downloadedTracks.insert(track, at: 0)
+                    saveIndex()
+                    recalcStorage()
+                } catch {
+                    await StreamResolver.shared.invalidate(videoId: track.videoId)
+                    ToastManager.shared.show("'\(track.title)' 오프라인 저장 실패", icon: "exclamationmark.triangle.fill")
+                }
             }
         }
     }
@@ -78,6 +108,7 @@ final class OfflineDownloadManager: ObservableObject {
     }
 
     func clearAll() {
+        pendingQueue.removeAll()
         if let files = try? FileManager.default.contentsOfDirectory(at: folderURL, includingPropertiesForKeys: nil) {
             for f in files {
                 try? FileManager.default.removeItem(at: f)
@@ -99,7 +130,6 @@ final class OfflineDownloadManager: ObservableObject {
     private func loadIndex() {
         guard let data = try? Data(contentsOf: indexURL),
               let list = try? JSONDecoder().decode([Track].self, from: data) else { return }
-        // Filter out any missing files
         downloadedTracks = list.filter { localFileURL(for: $0.videoId) != nil }
     }
 
