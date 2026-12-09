@@ -7,14 +7,23 @@ struct SearchView: View {
     @State private var query: String = ""
     @State private var suggestions: [String] = []
     @State private var results: [Track] = []
+    @State private var recentQueries: [String] = UserDefaults.standard.stringArray(forKey: "klang_recent_queries") ?? []
     @State private var isSearching: Bool = false
     @State private var errorMsg: String?
     @State private var suggestTask: Task<Void, Never>?
 
     var body: some View {
         NavigationStack {
-            VStack(spacing: 0) {
-                HStack(spacing: 8) {
+            VStack(alignment: .leading, spacing: 0) {
+                Text("검색")
+                    .font(.system(size: 28, weight: .heavy))
+                    .foregroundStyle(.white)
+                    .padding(.horizontal, 16)
+                    .padding(.top, 8)
+                    .padding(.bottom, 10)
+
+                // Sleek Frosted Glass Search Bar
+                HStack(spacing: 9) {
                     Image(systemName: "magnifyingglass")
                         .font(.system(size: 15, weight: .semibold))
                         .foregroundStyle(KlangTheme.textSecondary)
@@ -35,7 +44,7 @@ struct SearchView: View {
                                 return
                             }
                             suggestTask = Task {
-                                try? await Task.sleep(nanoseconds: 250_000_000)
+                                try? await Task.sleep(nanoseconds: 220_000_000)
                                 guard !Task.isCancelled else { return }
                                 let s = await InnertubeService.shared.searchSuggestions(query: trimmed)
                                 guard !Task.isCancelled else { return }
@@ -57,38 +66,72 @@ struct SearchView: View {
                     }
                 }
                 .padding(.horizontal, 14)
-                .padding(.vertical, 11)
+                .padding(.vertical, 12)
                 .background(
                     RoundedRectangle(cornerRadius: 13, style: .continuous)
                         .fill(KlangTheme.surfaceLight)
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 13, style: .continuous)
+                                .stroke(KlangTheme.hairline, lineWidth: 0.7)
+                        )
                 )
                 .padding(.horizontal, 16)
-                .padding(.vertical, 10)
+                .padding(.bottom, 12)
+
+                // Recent Search Pills (only when user has searched before)
+                if !recentQueries.isEmpty && results.isEmpty {
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        HStack(spacing: 8) {
+                            ForEach(recentQueries, id: \.self) { term in
+                                Button {
+                                    query = term
+                                    Task { await runSearch(term) }
+                                } label: {
+                                    Text(term)
+                                        .font(.system(size: 13, weight: .semibold))
+                                        .foregroundStyle(KlangTheme.textPrimary)
+                                        .padding(.horizontal, 13)
+                                        .padding(.vertical, 7)
+                                        .background(
+                                            Capsule()
+                                                .fill(KlangTheme.surface)
+                                                .overlay(Capsule().stroke(KlangTheme.hairline, lineWidth: 0.8))
+                                        )
+                                }
+                                .buttonStyle(.plain)
+                            }
+                        }
+                        .padding(.horizontal, 16)
+                        .padding(.bottom, 8)
+                    }
+                }
 
                 ScrollView {
-                    VStack(alignment: .leading, spacing: 6) {
+                    VStack(alignment: .leading, spacing: 0) {
                         if !suggestions.isEmpty && results.isEmpty {
-                            VStack(spacing: 0) {
-                                ForEach(suggestions, id: \.self) { item in
-                                    Button {
-                                        query = item
-                                        Task { await runSearch(item) }
-                                    } label: {
-                                        HStack(spacing: 10) {
-                                            Image(systemName: "magnifyingglass")
-                                                .font(.system(size: 13))
-                                                .foregroundStyle(KlangTheme.textMuted)
-                                            Text(item)
-                                                .font(.system(size: 15, weight: .medium))
-                                                .foregroundStyle(KlangTheme.textPrimary)
-                                            Spacer()
-                                        }
-                                        .padding(.horizontal, 18)
-                                        .padding(.vertical, 12)
+                            ForEach(suggestions, id: \.self) { item in
+                                Button {
+                                    query = item
+                                    Task { await runSearch(item) }
+                                } label: {
+                                    HStack(spacing: 11) {
+                                        Image(systemName: "magnifyingglass")
+                                            .font(.system(size: 13))
+                                            .foregroundStyle(KlangTheme.textMuted)
+                                        Text(item)
+                                            .font(.system(size: 15, weight: .medium))
+                                            .foregroundStyle(KlangTheme.textPrimary)
+                                        Spacer()
                                     }
-                                    .buttonStyle(.plain)
-                                    Divider().background(KlangTheme.hairline).padding(.leading, 42)
+                                    .padding(.horizontal, 18)
+                                    .padding(.vertical, 13)
                                 }
+                                .buttonStyle(.plain)
+                                Rectangle()
+                                    .fill(Color.white.opacity(0.06))
+                                    .frame(height: 0.5)
+                                    .padding(.leading, 44)
+                                    .padding(.trailing, 16)
                             }
                         }
 
@@ -107,13 +150,14 @@ struct SearchView: View {
                                 .frame(maxWidth: .infinity)
                                 .padding(.top, 60)
                         } else if !results.isEmpty {
-                            LazyVStack(spacing: 2) {
-                                ForEach(results) { track in
+                            LazyVStack(spacing: 0) {
+                                ForEach(Array(results.enumerated()), id: \.element.videoId) { idx, track in
                                     TrackRow(
                                         track: track,
                                         isCurrent: player.currentTrack?.videoId == track.videoId,
                                         isPlaying: player.isPlaying,
                                         isLiked: library.isLiked(track),
+                                        showDivider: idx < results.count - 1,
                                         onTap: { player.play(track: track, inList: results) },
                                         onPlayNext: { player.playNext(track) },
                                         onAddToQueue: { player.appendToQueue(track) },
@@ -121,17 +165,17 @@ struct SearchView: View {
                                     )
                                 }
                             }
-                        } else if query.isEmpty {
+                        } else if query.isEmpty && recentQueries.isEmpty {
                             VStack(spacing: 10) {
                                 Image(systemName: "magnifyingglass")
-                                    .font(.system(size: 30))
+                                    .font(.system(size: 28))
                                     .foregroundStyle(KlangTheme.textMuted)
-                                Text("듣고 싶은 곡이나 아티스트를 검색하세요")
+                                Text("곡이나 아티스트를 검색하세요")
                                     .font(.system(size: 14, weight: .medium))
                                     .foregroundStyle(KlangTheme.textSecondary)
                             }
                             .frame(maxWidth: .infinity)
-                            .padding(.top, 90)
+                            .padding(.top, 80)
                         }
 
                         Spacer(minLength: 96)
@@ -139,14 +183,14 @@ struct SearchView: View {
                 }
             }
             .background(KlangTheme.canvas.ignoresSafeArea())
-            .navigationTitle("검색")
-            .navigationBarTitleDisplayMode(.inline)
+            .toolbar(.hidden, for: .navigationBar)
         }
     }
 
     private func runSearch(_ term: String) async {
         let trimmed = term.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
+        saveRecentQuery(trimmed)
         isSearching = true
         errorMsg = nil
         suggestions = []
@@ -160,5 +204,14 @@ struct SearchView: View {
             errorMsg = "검색 중 오류가 발생했습니다."
         }
         isSearching = false
+    }
+
+    private func saveRecentQuery(_ q: String) {
+        recentQueries.removeAll { $0.caseInsensitiveCompare(q) == .orderedSame }
+        recentQueries.insert(q, at: 0)
+        if recentQueries.count > 8 {
+            recentQueries = Array(recentQueries.prefix(8))
+        }
+        UserDefaults.standard.set(recentQueries, forKey: "klang_recent_queries")
     }
 }

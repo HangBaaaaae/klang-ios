@@ -49,6 +49,8 @@ struct ContentView: View {
         }
         .sheet(isPresented: $showEQ) {
             EqualizerSheet(dsp: player.dsp)
+                .presentationDetents([.fraction(0.72), .large])
+                .presentationDragIndicator(.visible)
         }
     }
 }
