@@ -78,7 +78,7 @@ struct LyricsPickerSheet: View {
                 Spacer()
                 VStack(spacing: 10) {
                     ProgressView().tint(KlangTheme.accent)
-                    Text("LRCLIB · Netease 가사 후보 검색 중...")
+                    Text("Apple Music · LRCLIB 가사 후보 검색 중...")
                         .font(.system(size: 13, weight: .medium))
                         .foregroundStyle(KlangTheme.textSecondary)
                 }
@@ -123,7 +123,9 @@ struct LyricsPickerSheet: View {
         .background(KlangTheme.canvas.ignoresSafeArea())
         .onAppear {
             if searchQuery.isEmpty, let track = player.currentTrack {
-                searchQuery = "\(track.artist) \(track.title)"
+                let cleanArtist = LyricsService.normalizeArtist(track.artist)
+                let cleanTitle = LyricsService.normalizeTitle(track.title)
+                searchQuery = "\(cleanArtist) \(cleanTitle)".trimmingCharacters(in: .whitespaces)
             }
         }
     }
@@ -144,7 +146,7 @@ struct LyricsPickerSheet: View {
 
                     Text(candidate.source)
                         .font(.system(size: 11, weight: .bold))
-                        .foregroundStyle(KlangTheme.textSecondary)
+                        .foregroundStyle(candidate.source == "Apple Music" ? Color(red: 0.36, green: 0.86, blue: 0.58) : KlangTheme.textSecondary)
 
                     if !candidate.durationText.isEmpty {
                         Text("· \(candidate.durationText)")

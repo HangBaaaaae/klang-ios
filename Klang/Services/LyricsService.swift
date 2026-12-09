@@ -4,7 +4,7 @@ struct LyricCandidate: Identifiable, Hashable {
     let id: String
     let title: String
     let artist: String
-    let source: String       // "LRCLIB" or "Netease"
+    let source: String       // "Apple Music", "LyricsPlus", "LRCLIB", "Netease"
     let durationSeconds: Int
     let syncedLines: [LyricLine]
     let plainText: String?
@@ -28,13 +28,15 @@ struct LyricCandidate: Identifiable, Hashable {
         return ""
     }
 
-    var needsKoreanTranslation: Bool {
-        let sample: String
+    var sampleBodyText: String {
         if !syncedLines.isEmpty {
-            sample = syncedLines.prefix(16).map(\.text).joined(separator: " ")
-        } else {
-            sample = String((plainText ?? "").prefix(400))
+            return syncedLines.prefix(24).map(\.text).joined(separator: " ")
         }
+        return String((plainText ?? "").prefix(600))
+    }
+
+    var needsKoreanTranslation: Bool {
+        let sample = sampleBodyText
         guard !sample.isEmpty else { return false }
         var hangulCount = 0
         var letterCount = 0
@@ -61,8 +63,37 @@ private struct LRCLibRecord: Decodable {
     let plainLyrics: String?
 }
 
-/// Multi-source synced lyrics engine (LRCLIB + Netease Cloud Music) with candidate selection
-/// and on-demand Korean line translation.
+private struct ITunesSearchResponse: Decodable {
+    let results: [ITunesTrack]?
+}
+
+private struct ITunesTrack: Decodable {
+    let trackName: String?
+    let artistName: String?
+    let collectionName: String?
+    let trackTimeMillis: Int?
+}
+
+private struct LyricsPlusResponse: Decodable {
+    struct Metadata: Decodable {
+        let source: String?
+        let title: String?
+        let artist: String?
+        let totalDuration: String?
+    }
+    struct Line: Decodable {
+        let time: Double?
+        let text: String?
+    }
+    let metadata: Metadata?
+    let lyrics: [Line]?
+}
+
+/// Korean-first Multi-Source Synced Lyrics Engine:
+/// 1. iTunes US Global Metadata Bridge (maps Korean titles like "아일릿 체포하겠어" -> "ILLIT - You're Under Arrest")
+/// 2. Apple Music / LyricsPlus official synced lyrics (authentic Hangul!)
+/// 3. LRCLIB synced & plain lyrics (queried with both global iTunes & Korean metadata)
+/// 4. Strictly sanitized Netease fallback (blocks Chinese covers, 中文版, and Chinese-only lyric spam)
 actor LyricsService {
     static let shared = LyricsService()
 
@@ -70,28 +101,66 @@ actor LyricsService {
     private var translationCache: [String: [String]] = [:]
 
     func fetchCandidates(for track: Track, customQuery: String? = nil) async -> [LyricCandidate] {
-        let cacheKey = customQuery.map { "q:\($0.lowercased())" } ?? "v:\(track.videoId)"
+        let trimmedCustom = customQuery?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let isManual = (trimmedCustom != nil && !(trimmedCustom?.isEmpty ?? true))
+        let cacheKey = isManual ? "q:\(trimmedCustom!.lowercased())" : "v:\(track.videoId)"
         if let cached = candidateCache[cacheKey], !cached.isEmpty {
             return cached
         }
 
-        let cleanTitle = normalizeTitle(track.title)
-        let cleanArtist = track.artist.trimmingCharacters(in: .whitespacesAndNewlines)
-        let searchQuery = (customQuery?.trimmingCharacters(in: .whitespacesAndNewlines)).flatMap { $0.isEmpty ? nil : $0 }
-            ?? "\(cleanArtist) \(cleanTitle)"
+        let cleanTitle = Self.normalizeTitle(track.title)
+        let cleanArtist = Self.normalizeArtist(track.artist)
+        let primaryQuery = isManual ? trimmedCustom! : "\(cleanArtist) \(cleanTitle)".trimmingCharacters(in: .whitespaces)
 
-        // Fetch LRCLIB exact + LRCLIB search + Netease in parallel!
-        async let lrcExactTask: [LyricCandidate] = customQuery == nil
-            ? fetchLRCLibExact(title: cleanTitle, artist: cleanArtist, duration: track.durationSeconds)
-            : []
-        async let lrcSearchTask = fetchLRCLibSearch(query: searchQuery)
-        async let lrcTitleOnlyTask: [LyricCandidate] = customQuery == nil
-            ? fetchLRCLibSearch(query: cleanTitle)
-            : []
-        async let neteaseTask = fetchNeteaseCandidates(query: searchQuery)
+        // Step 1: Fast iTunes US metadata bridge (~200ms) so Korean songs hit Apple Music & LRCLIB accurately!
+        let itunesMatches = await resolveITunesMetadata(query: primaryQuery, targetDuration: isManual ? 0 : track.durationSeconds)
+        let topITunes = itunesMatches.first
 
-        let combined = await (lrcExactTask + lrcSearchTask + neteaseTask + lrcTitleOnlyTask)
-        let ranked = rankAndDeduplicate(combined, targetDuration: track.durationSeconds)
+        // Step 2: Parallel multi-provider fetches
+        async let appleFromITunesTask = fetchLyricsPlusOptional(topITunes, fallbackDuration: track.durationSeconds)
+        let shouldQueryRawApple = !isManual && !(
+            topITunes != nil
+            && topITunes!.title.caseInsensitiveCompare(cleanTitle) == .orderedSame
+            && topITunes!.artist.caseInsensitiveCompare(cleanArtist) == .orderedSame
+        )
+        async let appleFromRawTask: [LyricCandidate] = shouldQueryRawApple
+            ? fetchLyricsPlus(title: cleanTitle, artist: cleanArtist, album: track.album, duration: track.durationSeconds)
+            : []
+        async let lrcITunesExactTask = fetchLRCLibExactOptional(topITunes)
+        async let lrcITunesSearchTask: [LyricCandidate] = topITunes != nil
+            ? fetchLRCLibSearch(query: "\(topITunes!.artist) \(topITunes!.title)")
+            : []
+        async let lrcRawExactTask: [LyricCandidate] = isManual
+            ? []
+            : fetchLRCLibExact(title: cleanTitle, artist: cleanArtist, duration: track.durationSeconds)
+        async let lrcRawSearchTask = fetchLRCLibSearch(query: primaryQuery)
+        async let lrcTitleOnlyTask: [LyricCandidate] = isManual
+            ? []
+            : fetchLRCLibSearch(query: cleanTitle)
+        // Netease queried only as sanitized backup (never overrides Apple Music / LRCLIB with Chinese junk)
+        async let neteaseTask = fetchNeteaseCandidates(query: primaryQuery)
+
+        let combined = await (
+            appleFromITunesTask
+            + appleFromRawTask
+            + lrcITunesExactTask
+            + lrcITunesSearchTask
+            + lrcRawExactTask
+            + lrcRawSearchTask
+            + lrcTitleOnlyTask
+            + neteaseTask
+        )
+
+        let contextString = isManual ? trimmedCustom! : "\(track.title) \(track.artist)"
+        let wantsHangul = Self.containsHangul(contextString)
+        let wantsChinese = Self.containsHanzi(contextString) && !wantsHangul && !Self.containsKana(contextString)
+
+        let ranked = rankAndFilter(
+            combined,
+            targetDuration: isManual ? (topITunes?.durationSeconds ?? 0) : track.durationSeconds,
+            wantsHangul: wantsHangul,
+            wantsChinese: wantsChinese
+        )
         if !ranked.isEmpty {
             candidateCache[cacheKey] = ranked
         }
@@ -126,10 +195,130 @@ actor LyricsService {
         return translated
     }
 
-    // MARK: - LRCLIB
+    // MARK: - Provider 0: iTunes US Official Metadata Bridge
+
+    private struct ResolvedITunes {
+        let title: String
+        let artist: String
+        let album: String
+        let durationSeconds: Int
+    }
+
+    private func resolveITunesMetadata(query: String, targetDuration: Int) async -> [ResolvedITunes] {
+        guard !query.isEmpty,
+              var comps = URLComponents(string: "https://itunes.apple.com/search") else { return [] }
+        comps.queryItems = [
+            URLQueryItem(name: "term", value: query),
+            URLQueryItem(name: "country", value: "US"),
+            URLQueryItem(name: "entity", value: "song"),
+            URLQueryItem(name: "limit", value: "5"),
+        ]
+        guard let url = comps.url else { return [] }
+        var req = URLRequest(url: url)
+        req.timeoutInterval = 3.5
+        req.setValue("Klang-iOS/2.0", forHTTPHeaderField: "User-Agent")
+
+        guard let (data, resp) = try? await URLSession.shared.data(for: req),
+              let http = resp as? HTTPURLResponse, http.statusCode == 200,
+              let decoded = try? JSONDecoder().decode(ITunesSearchResponse.self, from: data),
+              let results = decoded.results else {
+            return []
+        }
+
+        let badKeywords = ["instrumental", "karaoke", "inst.", "(inst)", "sped up", "slowed", "remix"]
+        let queryLower = query.lowercased()
+
+        var matches: [ResolvedITunes] = []
+        for item in results {
+            guard let t = item.trackName?.trimmingCharacters(in: .whitespacesAndNewlines), !t.isEmpty,
+                  let a = item.artistName?.trimmingCharacters(in: .whitespacesAndNewlines), !a.isEmpty else { continue }
+            let tl = t.lowercased()
+            if badKeywords.contains(where: { tl.contains($0) && !queryLower.contains($0) }) { continue }
+            let dur = (item.trackTimeMillis ?? 0) / 1000
+            if targetDuration > 0 && dur > 0 && abs(dur - targetDuration) > 25 { continue }
+            matches.append(ResolvedITunes(title: t, artist: a, album: item.collectionName ?? "", durationSeconds: dur))
+        }
+        return matches
+    }
+
+    private func fetchLyricsPlusOptional(_ it: ResolvedITunes?, fallbackDuration: Int) async -> [LyricCandidate] {
+        guard let it else { return [] }
+        return await fetchLyricsPlus(
+            title: it.title,
+            artist: it.artist,
+            album: it.album,
+            duration: it.durationSeconds > 0 ? it.durationSeconds : fallbackDuration
+        )
+    }
+
+    private func fetchLRCLibExactOptional(_ it: ResolvedITunes?) async -> [LyricCandidate] {
+        guard let it else { return [] }
+        return await fetchLRCLibExact(title: it.title, artist: it.artist, duration: it.durationSeconds)
+    }
+
+    // MARK: - Provider 1: Apple Music / LyricsPlus Official Synced Lyrics
+
+    private func fetchLyricsPlus(title: String, artist: String, album: String, duration: Int) async -> [LyricCandidate] {
+        guard !title.isEmpty, !artist.isEmpty,
+              var comps = URLComponents(string: "https://lyricsplus.binimum.org/v2/lyrics/get") else { return [] }
+        var items = [
+            URLQueryItem(name: "title", value: title),
+            URLQueryItem(name: "artist", value: artist),
+            URLQueryItem(name: "source", value: "apple,lyricsplus,musixmatch,spotify"),
+        ]
+        if !album.isEmpty {
+            items.append(URLQueryItem(name: "album", value: album))
+        }
+        if duration > 0 {
+            items.append(URLQueryItem(name: "duration", value: String(duration)))
+        }
+        comps.queryItems = items
+        guard let url = comps.url else { return [] }
+        var req = URLRequest(url: url)
+        req.timeoutInterval = 5.5
+        req.setValue("Klang-iOS/2.0", forHTTPHeaderField: "User-Agent")
+
+        guard let (data, resp) = try? await URLSession.shared.data(for: req),
+              let http = resp as? HTTPURLResponse, http.statusCode == 200,
+              let decoded = try? JSONDecoder().decode(LyricsPlusResponse.self, from: data),
+              let rawLines = decoded.lyrics, !rawLines.isEmpty else {
+            return []
+        }
+
+        let lines: [LyricLine] = rawLines.compactMap { item in
+            guard let ms = item.time, let txt = item.text?.trimmingCharacters(in: .whitespacesAndNewlines), !txt.isEmpty else {
+                return nil
+            }
+            return LyricLine(timeSeconds: max(0, ms / 1000.0), text: txt)
+        }.sorted { $0.timeSeconds < $1.timeSeconds }
+
+        guard lines.count >= 4 else { return [] }
+
+        let meta = decoded.metadata
+        let rawSource = (meta?.source ?? "LyricsPlus").lowercased()
+        let label = (rawSource == "apple" || rawSource == "lrc.red") ? "Apple Music" : "LyricsPlus"
+        let outTitle = (meta?.title?.isEmpty == false) ? meta!.title! : title
+        let outArtist = (meta?.artist?.isEmpty == false) ? meta!.artist! : artist
+        let parsedDur = parseDurationString(meta?.totalDuration) ?? duration
+
+        return [
+            LyricCandidate(
+                id: "lp:\(label):\(outTitle.lowercased()):\(outArtist.lowercased()):\(parsedDur)",
+                title: outTitle,
+                artist: outArtist,
+                source: label,
+                durationSeconds: parsedDur,
+                syncedLines: lines,
+                plainText: nil
+            )
+        ]
+    }
+
+    // MARK: - Provider 2: LRCLIB
 
     private func fetchLRCLibExact(title: String, artist: String, duration: Int) async -> [LyricCandidate] {
-        var comps = URLComponents(string: "https://lrclib.net/api/get")!
+        guard !title.isEmpty, !artist.isEmpty,
+              var comps = URLComponents(string: "https://lrclib.net/api/get") else { return [] }
         var items = [
             URLQueryItem(name: "track_name", value: title),
             URLQueryItem(name: "artist_name", value: artist),
@@ -140,7 +329,7 @@ actor LyricsService {
         comps.queryItems = items
         guard let url = comps.url else { return [] }
         var req = URLRequest(url: url)
-        req.timeoutInterval = 8
+        req.timeoutInterval = 6.0
         req.setValue("Klang-iOS/2.0 (https://github.com/HangBaaaaae/klang-ios)", forHTTPHeaderField: "User-Agent")
 
         guard let (data, resp) = try? await URLSession.shared.data(for: req),
@@ -153,11 +342,12 @@ actor LyricsService {
     }
 
     private func fetchLRCLibSearch(query: String) async -> [LyricCandidate] {
-        var comps = URLComponents(string: "https://lrclib.net/api/search")!
+        guard !query.isEmpty,
+              var comps = URLComponents(string: "https://lrclib.net/api/search") else { return [] }
         comps.queryItems = [URLQueryItem(name: "q", value: query)]
         guard let url = comps.url else { return [] }
         var req = URLRequest(url: url)
-        req.timeoutInterval = 8
+        req.timeoutInterval = 6.5
         req.setValue("Klang-iOS/2.0 (https://github.com/HangBaaaaae/klang-ios)", forHTTPHeaderField: "User-Agent")
 
         guard let (data, resp) = try? await URLSession.shared.data(for: req),
@@ -187,20 +377,28 @@ actor LyricsService {
         )
     }
 
-    // MARK: - Netease Cloud Music (Great for Korean/K-POP & Japanese Synced LRC)
+    // MARK: - Provider 3: Sanitized Netease Backup (Blocks Chinese Cover Spam!)
 
     private func fetchNeteaseCandidates(query: String) async -> [LyricCandidate] {
-        var comps = URLComponents(string: "https://music.163.com/api/search/get")!
-        comps.queryItems = [
+        guard !query.isEmpty,
+              let url = URL(string: "https://music.163.com/api/cloudsearch/pc") else { return [] }
+
+        var req = URLRequest(url: url)
+        req.httpMethod = "POST"
+        req.timeoutInterval = 5.5
+        req.setValue("Mozilla/5.0", forHTTPHeaderField: "User-Agent")
+        req.setValue("https://music.163.com/", forHTTPHeaderField: "Referer")
+        req.setValue("os=pc; appver=2.9.7", forHTTPHeaderField: "Cookie")
+        req.setValue("application/x-www-form-urlencoded", forHTTPHeaderField: "Content-Type")
+
+        var bodyComps = URLComponents()
+        bodyComps.queryItems = [
             URLQueryItem(name: "s", value: query),
             URLQueryItem(name: "type", value: "1"),
             URLQueryItem(name: "limit", value: "4"),
+            URLQueryItem(name: "offset", value: "0"),
         ]
-        guard let url = comps.url else { return [] }
-        var req = URLRequest(url: url)
-        req.timeoutInterval = 7
-        req.setValue("Mozilla/5.0", forHTTPHeaderField: "User-Agent")
-        req.setValue("https://music.163.com/", forHTTPHeaderField: "Referer")
+        req.httpBody = bodyComps.percentEncodedQuery?.data(using: .utf8)
 
         guard let (data, resp) = try? await URLSession.shared.data(for: req),
               let http = resp as? HTTPURLResponse, http.statusCode == 200,
@@ -210,18 +408,25 @@ actor LyricsService {
             return []
         }
 
+        let blockedTerms = ["中文版", "翻唱", "纯音乐", "伴奏", "dj版", "inst.", "(inst)", "remix", "karaoke", "cover", "小迷妹"]
         var out: [LyricCandidate] = []
+
         for song in songs.prefix(3) {
             guard let sid = song["id"] as? Int else { continue }
             let name = song["name"] as? String ?? ""
-            let durMs = song["duration"] as? Int ?? 0
-            let artists = (song["artists"] as? [[String: Any]] ?? []).compactMap { $0["name"] as? String }.joined(separator: ", ")
+            let durMs = (song["dt"] as? Int) ?? (song["duration"] as? Int) ?? 0
+            let arList = (song["ar"] as? [[String: Any]]) ?? (song["artists"] as? [[String: Any]]) ?? []
+            let artists = arList.compactMap { $0["name"] as? String }.joined(separator: ", ")
+
+            let combinedMeta = "\(name) \(artists)".lowercased()
+            if blockedTerms.contains(where: { combinedMeta.contains($0) }) { continue }
 
             guard let lyrURL = URL(string: "https://music.163.com/api/song/lyric?id=\(sid)&lv=1&tv=-1") else { continue }
             var lreq = URLRequest(url: lyrURL)
-            lreq.timeoutInterval = 6
+            lreq.timeoutInterval = 5.0
             lreq.setValue("Mozilla/5.0", forHTTPHeaderField: "User-Agent")
             lreq.setValue("https://music.163.com/", forHTTPHeaderField: "Referer")
+            lreq.setValue("os=pc; appver=2.9.7", forHTTPHeaderField: "Cookie")
 
             guard let (ldata, lresp) = try? await URLSession.shared.data(for: lreq),
                   let lhttp = lresp as? HTTPURLResponse, lhttp.statusCode == 200,
@@ -229,12 +434,8 @@ actor LyricsService {
                   let lrcObj = lroot["lrc"] as? [String: Any],
                   let lrcText = lrcObj["lyric"] as? String, !lrcText.isEmpty else { continue }
 
-            let lines = parseLRC(lrcText).filter { line in
-                // Strip Chinese metadata credit lines (作词/作曲/编曲) just like PC Klang!
-                let t = line.text
-                return !t.hasPrefix("作词") && !t.hasPrefix("作曲") && !t.hasPrefix("编曲") && !t.hasPrefix("制作人")
-            }
-            guard !lines.isEmpty else { continue }
+            let lines = parseLRC(lrcText).filter { !Self.isCreditLine($0.text) }
+            guard lines.count >= 4 else { continue }
             out.append(LyricCandidate(
                 id: "netease:\(sid)",
                 title: name,
@@ -248,27 +449,131 @@ actor LyricsService {
         return out
     }
 
-    // MARK: - Ranking & Helpers
+    // MARK: - Anti-Chinese Spam Filter & Korean-First Ranking
 
-    private func rankAndDeduplicate(_ list: [LyricCandidate], targetDuration: Int) -> [LyricCandidate] {
+    private func rankAndFilter(
+        _ list: [LyricCandidate],
+        targetDuration: Int,
+        wantsHangul: Bool,
+        wantsChinese: Bool
+    ) -> [LyricCandidate] {
         var seen = Set<String>()
-        var unique: [LyricCandidate] = []
+        var filtered: [(score: Int, cand: LyricCandidate)] = []
+
         for c in list {
-            let sig = "\(c.source):\(c.title.lowercased()):\(c.durationSeconds):\(c.isSynced)"
-            if !seen.contains(sig) {
-                seen.insert(sig)
-                unique.append(c)
+            let body = c.sampleBodyText
+            guard !body.isEmpty else { continue }
+
+            // HARD REJECT Chinese-only lyrics / Chinese cover songs unless user explicitly searched in Chinese Hanzi!
+            if !wantsChinese {
+                if Self.isChineseDominated(body) { continue }
+                if c.source == "Netease" && Self.containsHanzi(c.artist) && !Self.containsHangul(body) {
+                    continue
+                }
+            }
+
+            let sig = "\(c.source):\(c.title.lowercased()):\(c.durationSeconds):\(c.isSynced):\(c.previewText.prefix(18))"
+            if seen.contains(sig) { continue }
+            seen.insert(sig)
+
+            var score = 0
+            if c.isSynced { score += 50 }
+
+            switch c.source {
+            case "Apple Music": score += 28
+            case "LyricsPlus": score += 20
+            case "LRCLIB": score += 16
+            default: score += 2 // Netease sits cleanly below Apple Music & LRCLIB
+            }
+
+            if wantsHangul {
+                if Self.containsHangul(body) {
+                    score += 35
+                } else {
+                    // Demote romanized-only lyrics (e.g. "Saekki songarak...") below authentic Hangul
+                    score -= 18
+                }
+            }
+
+            if targetDuration > 0 && c.durationSeconds > 0 {
+                let diff = abs(c.durationSeconds - targetDuration)
+                if diff <= 3 {
+                    score += 25
+                } else if diff <= 8 {
+                    score += 12
+                } else if diff > 25 {
+                    score -= 22
+                }
+            }
+
+            filtered.append((score, c))
+        }
+
+        return filtered
+            .sorted { $0.score > $1.score }
+            .prefix(12)
+            .map(\.cand)
+    }
+
+    // MARK: - Script Detection & Text Cleaning Helpers
+
+    private static func containsHangul(_ s: String) -> Bool {
+        s.unicodeScalars.contains { (0xAC00...0xD7A3).contains($0.value) || (0x3131...0x318E).contains($0.value) }
+    }
+
+    private static func containsKana(_ s: String) -> Bool {
+        s.unicodeScalars.contains { (0x3040...0x309F).contains($0.value) || (0x30A0...0x30FF).contains($0.value) }
+    }
+
+    private static func containsHanzi(_ s: String) -> Bool {
+        s.unicodeScalars.contains { (0x4E00...0x9FFF).contains($0.value) }
+    }
+
+    /// Detects Chinese-only lyrics (Hanzi present without Japanese Kana or Korean Hangul).
+    private static func isChineseDominated(_ s: String) -> Bool {
+        var hanzi = 0
+        var hangul = 0
+        var kana = 0
+        var letters = 0
+        for sc in s.unicodeScalars {
+            let v = sc.value
+            if (0x4E00...0x9FFF).contains(v) {
+                hanzi += 1
+                letters += 1
+            } else if (0xAC00...0xD7A3).contains(v) || (0x3131...0x318E).contains(v) {
+                hangul += 1
+                letters += 1
+            } else if (0x3040...0x309F).contains(v) || (0x30A0...0x30FF).contains(v) {
+                kana += 1
+                letters += 1
+            } else if CharacterSet.letters.contains(sc) {
+                letters += 1
             }
         }
-        return unique.sorted { a, b in
-            if a.isSynced != b.isSynced { return a.isSynced }
-            if targetDuration > 0 && a.durationSeconds > 0 && b.durationSeconds > 0 {
-                let da = abs(a.durationSeconds - targetDuration)
-                let db = abs(b.durationSeconds - targetDuration)
-                if abs(da - db) > 3 { return da < db }
-            }
-            return a.source == "LRCLIB" && b.source != "LRCLIB"
-        }.prefix(12).map { $0 }
+        guard letters > 0 else { return false }
+        if kana >= 3 { return false } // Japanese lyrics use Kanji + Kana
+        if hangul >= 4 && hanzi <= 3 { return false } // Korean lyrics with rare Hanja
+        if hanzi >= 6 && hangul == 0 { return true }
+        return Double(hanzi) / Double(letters) > 0.18
+    }
+
+    private static func isCreditLine(_ text: String) -> Bool {
+        let t = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        let prefixes = [
+            "作词", "作曲", "编曲", "制作人", "混音", "母带", "录音", "监制", "出品",
+            "词 :", "曲 :", "词:", "曲:", "和声", "吉他", "钢琴", "贝斯", "鼓", "弦乐",
+            "发行", "版权", "统筹", "Lyrics by", "Composed by", "Arranged by", "Produced by"
+        ]
+        return prefixes.contains { t.localizedCaseInsensitiveHasPrefix($0) }
+    }
+
+    private func parseDurationString(_ str: String?) -> Int? {
+        guard let str, !str.isEmpty else { return nil }
+        let parts = str.split(separator: ":")
+        if parts.count == 2, let m = Int(parts[0]), let s = Double(parts[1]) {
+            return m * 60 + Int(s.rounded())
+        }
+        return nil
     }
 
     private func translateBatch(_ text: String) async -> String? {
@@ -327,10 +632,10 @@ actor LyricsService {
         return lines.sorted { $0.timeSeconds < $1.timeSeconds }
     }
 
-    private func normalizeTitle(_ title: String) -> String {
+    static func normalizeTitle(_ title: String) -> String {
         var s = title
         let patterns = [
-            #"\s*[\(\[](?:official\s*(?:music\s*)?(?:video|audio|mv|lyric\s*video)|mv|m/v|lyrics?|live|audio|4k|hd|remastered)[^\)\]]*[\)\]]"#,
+            #"\s*[\(\[](?:official\s*(?:music\s*)?(?:video|audio|mv|lyric\s*video)|mv|m/v|lyrics?|live|audio|4k|hd|remastered|prod\.?[^\)\]]*)[^\)\]]*[\)\]]"#,
             #"\s*[\(\[](?:feat\.?|ft\.?)[^\)\]]*[\)\]]"#,
         ]
         for p in patterns {
@@ -339,5 +644,24 @@ actor LyricsService {
             }
         }
         return s.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    static func normalizeArtist(_ artist: String) -> String {
+        var s = artist.replacingOccurrences(of: " - Topic", with: "", options: .caseInsensitive)
+        // Strip bilingual parentheses like "아일릿 (ILLIT)" -> prefer clean first token for search
+        if let range = s.range(of: #"\s*[\(\[].*?[\)\]]"#, options: .regularExpression) {
+            let stripped = s.replacingCharacters(in: range, with: "").trimmingCharacters(in: .whitespaces)
+            if !stripped.isEmpty { s = stripped }
+        }
+        if let first = s.components(separatedBy: " 및 ").first, !first.isEmpty {
+            s = first
+        }
+        return s.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+}
+
+private extension String {
+    func localizedCaseInsensitiveHasPrefix(_ prefix: String) -> Bool {
+        range(of: prefix, options: [.anchored, .caseInsensitive]) != nil
     }
 }
