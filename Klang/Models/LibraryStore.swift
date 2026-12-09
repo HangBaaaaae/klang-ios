@@ -6,20 +6,65 @@ final class LibraryStore: ObservableObject {
     @Published var recentTracks: [Track] = []
     @Published var playlists: [UserPlaylist] = []
 
+    // Synced from authenticated YouTube Music account
+    @Published var accountLikedTracks: [Track] = []
+    @Published var accountPlaylists: [RemotePlaylist] = []
+    @Published var isSyncingAccount: Bool = false
+
     private let likedURL: URL
     private let recentURL: URL
     private let playlistsURL: URL
+    private let accountLikedURL: URL
+    private let accountPlaylistsURL: URL
+
+    var allLikedTracks: [Track] {
+        var seen = Set<String>()
+        var merged: [Track] = []
+        for t in likedTracks + accountLikedTracks where !seen.contains(t.videoId) {
+            seen.insert(t.videoId)
+            merged.append(t)
+        }
+        return merged
+    }
 
     init() {
         let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first!
         self.likedURL = docs.appendingPathComponent("klang_liked.json")
         self.recentURL = docs.appendingPathComponent("klang_recent.json")
         self.playlistsURL = docs.appendingPathComponent("klang_playlists.json")
+        self.accountLikedURL = docs.appendingPathComponent("klang_account_liked.json")
+        self.accountPlaylistsURL = docs.appendingPathComponent("klang_account_playlists.json")
         loadAll()
+    }
+
+    func syncAccountLibrary() async {
+        guard KeychainAuthStore.shared.isSignedIn else { return }
+        isSyncingAccount = true
+        defer { isSyncingAccount = false }
+
+        async let likedTask = try? InnertubeService.shared.fetchAccountLikedSongs()
+        async let playlistsTask = try? InnertubeService.shared.fetchAccountPlaylists()
+
+        if let liked = await likedTask, !liked.isEmpty {
+            accountLikedTracks = liked
+            save(liked, to: accountLikedURL)
+        }
+        if let pls = await playlistsTask {
+            accountPlaylists = pls
+            save(pls, to: accountPlaylistsURL)
+        }
+    }
+
+    func clearAccountCache() {
+        accountLikedTracks = []
+        accountPlaylists = []
+        try? FileManager.default.removeItem(at: accountLikedURL)
+        try? FileManager.default.removeItem(at: accountPlaylistsURL)
     }
 
     func isLiked(_ track: Track) -> Bool {
         likedTracks.contains { $0.videoId == track.videoId }
+            || accountLikedTracks.contains { $0.videoId == track.videoId }
     }
 
     func toggleLike(_ track: Track) {
@@ -71,6 +116,8 @@ final class LibraryStore: ObservableObject {
         likedTracks = load([Track].self, from: likedURL) ?? []
         recentTracks = load([Track].self, from: recentURL) ?? []
         playlists = load([UserPlaylist].self, from: playlistsURL) ?? []
+        accountLikedTracks = load([Track].self, from: accountLikedURL) ?? []
+        accountPlaylists = load([RemotePlaylist].self, from: accountPlaylistsURL) ?? []
     }
 
     private func load<T: Decodable>(_ type: T.Type, from url: URL) -> T? {

@@ -7,6 +7,30 @@ struct LyricsResult {
 
     var isSynced: Bool { !syncedLines.isEmpty }
     var isEmpty: Bool { syncedLines.isEmpty && (plainText?.isEmpty ?? true) }
+
+    /// True if lyrics contain mostly non-Korean text (e.g., English/Japanese) worth translating.
+    var needsKoreanTranslation: Bool {
+        let sample: String
+        if !syncedLines.isEmpty {
+            sample = syncedLines.prefix(16).map(\.text).joined(separator: " ")
+        } else {
+            sample = String((plainText ?? "").prefix(400))
+        }
+        guard !sample.isEmpty else { return false }
+        var hangulCount = 0
+        var letterCount = 0
+        for scalar in sample.unicodeScalars {
+            let v = scalar.value
+            if (0xAC00...0xD7A3).contains(v) || (0x3131...0x318E).contains(v) {
+                hangulCount += 1
+                letterCount += 1
+            } else if CharacterSet.letters.contains(scalar) {
+                letterCount += 1
+            }
+        }
+        guard letterCount >= 8 else { return false }
+        return Double(hangulCount) / Double(letterCount) < 0.35
+    }
 }
 
 private struct LRCLibResponse: Decodable {
@@ -14,11 +38,12 @@ private struct LRCLibResponse: Decodable {
     let plainLyrics: String?
 }
 
-/// Fetches time-synced LRC lyrics from LRCLIB with clean title normalization.
+/// Fetches time-synced LRC lyrics from LRCLIB and provides on-demand Korean line translations.
 actor LyricsService {
     static let shared = LyricsService()
 
     private var cache: [String: LyricsResult] = [:]
+    private var translationCache: [String: [String]] = [:]
 
     func fetchLyrics(for track: Track) async -> LyricsResult {
         if let cached = cache[track.videoId] {
@@ -28,14 +53,12 @@ actor LyricsService {
         let cleanTitle = normalizeTitle(track.title)
         let cleanArtist = track.artist.trimmingCharacters(in: .whitespacesAndNewlines)
 
-        // 1. Direct exact lookup
         if let result = await queryExact(title: cleanTitle, artist: cleanArtist, duration: track.durationSeconds),
            !result.isEmpty {
             cache[track.videoId] = result
             return result
         }
 
-        // 2. Fuzzy search lookup
         if let result = await querySearch(query: "\(cleanArtist) \(cleanTitle)"),
            !result.isEmpty {
             cache[track.videoId] = result
@@ -52,6 +75,58 @@ actor LyricsService {
         return empty
     }
 
+    func translateLinesToKorean(videoId: String, lines: [String]) async -> [String] {
+        if let cached = translationCache[videoId], cached.count == lines.count {
+            return cached
+        }
+        guard !lines.isEmpty else { return [] }
+
+        var translated: [String] = []
+        let chunkSize = 20
+        var idx = 0
+        while idx < lines.count {
+            let end = min(idx + chunkSize, lines.count)
+            let batch = Array(lines[idx..<end])
+            let joined = batch.joined(separator: "\n")
+            if let result = await translateBatch(joined) {
+                let split = result.components(separatedBy: "\n")
+                for i in 0..<batch.count {
+                    let tr = i < split.count ? split[i].trimmingCharacters(in: .whitespaces) : ""
+                    // Omit redundant translation when identical to original
+                    translated.append(tr.caseInsensitiveCompare(batch[i]) == .orderedSame ? "" : tr)
+                }
+            } else {
+                translated.append(contentsOf: Array(repeating: "", count: batch.count))
+            }
+            idx = end
+        }
+        translationCache[videoId] = translated
+        return translated
+    }
+
+    private func translateBatch(_ text: String) async -> String? {
+        var comps = URLComponents(string: "https://translate.googleapis.com/translate_a/single")!
+        comps.queryItems = [
+            URLQueryItem(name: "client", value: "gtx"),
+            URLQueryItem(name: "sl", value: "auto"),
+            URLQueryItem(name: "tl", value: "ko"),
+            URLQueryItem(name: "dt", value: "t"),
+            URLQueryItem(name: "q", value: text),
+        ]
+        guard let url = comps.url else { return nil }
+        var req = URLRequest(url: url)
+        req.timeoutInterval = 12
+        req.setValue("Mozilla/5.0", forHTTPHeaderField: "User-Agent")
+
+        guard let (data, resp) = try? await URLSession.shared.data(for: req),
+              let http = resp as? HTTPURLResponse, http.statusCode == 200,
+              let root = try? JSONSerialization.jsonObject(with: data) as? [Any],
+              let segments = root.first as? [[Any]] else {
+            return nil
+        }
+        return segments.compactMap { $0.first as? String }.joined()
+    }
+
     private func queryExact(title: String, artist: String, duration: Int) async -> LyricsResult? {
         var comps = URLComponents(string: "https://lrclib.net/api/get")!
         var items = [
@@ -65,7 +140,7 @@ actor LyricsService {
         guard let url = comps.url else { return nil }
         var req = URLRequest(url: url)
         req.timeoutInterval = 10
-        req.setValue("Klang-iOS/0.1 (https://github.com/HangBaaaaae/klang-ios)", forHTTPHeaderField: "User-Agent")
+        req.setValue("Klang-iOS/1.0 (https://github.com/HangBaaaaae/klang-ios)", forHTTPHeaderField: "User-Agent")
 
         guard let (data, resp) = try? await URLSession.shared.data(for: req),
               let http = resp as? HTTPURLResponse, http.statusCode == 200,
@@ -81,7 +156,7 @@ actor LyricsService {
         guard let url = comps.url else { return nil }
         var req = URLRequest(url: url)
         req.timeoutInterval = 10
-        req.setValue("Klang-iOS/0.1 (https://github.com/HangBaaaaae/klang-ios)", forHTTPHeaderField: "User-Agent")
+        req.setValue("Klang-iOS/1.0 (https://github.com/HangBaaaaae/klang-ios)", forHTTPHeaderField: "User-Agent")
 
         guard let (data, resp) = try? await URLSession.shared.data(for: req),
               let http = resp as? HTTPURLResponse, http.statusCode == 200,

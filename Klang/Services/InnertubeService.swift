@@ -19,7 +19,7 @@ actor InnertubeService {
         ]
     }
 
-    private func post(_ endpoint: String, body: [String: Any]) async throws -> [String: Any] {
+    private func post(_ endpoint: String, body: [String: Any], authenticated: Bool = true) async throws -> [String: Any] {
         guard let url = URL(string: "\(baseURL)/\(endpoint)?prettyPrint=false") else {
             throw URLError(.badURL)
         }
@@ -34,6 +34,14 @@ actor InnertubeService {
         req.setValue("https://music.youtube.com/", forHTTPHeaderField: "Referer")
         req.setValue(userAgent, forHTTPHeaderField: "User-Agent")
         req.setValue("ko-KR,ko;q=0.9,en-US;q=0.8", forHTTPHeaderField: "Accept-Language")
+
+        if authenticated, let auth = KeychainAuthStore.shared.authHeadersSnapshot() {
+            req.setValue(auth.cookie, forHTTPHeaderField: "Cookie")
+            req.setValue(auth.authorization, forHTTPHeaderField: "Authorization")
+            req.setValue("https://music.youtube.com", forHTTPHeaderField: "X-Origin")
+            req.setValue("0", forHTTPHeaderField: "X-Goog-AuthUser")
+        }
+
         req.httpBody = try JSONSerialization.data(withJSONObject: payload)
 
         let (data, resp) = try await URLSession.shared.data(for: req)
@@ -100,9 +108,51 @@ actor InnertubeService {
         let json = try await post("browse", body: ["browseId": "FEmusic_home"])
         let tracks = deduplicate(extractTracks(from: json))
         if !tracks.isEmpty {
-            return Array(tracks.prefix(24))
+            return Array(tracks.prefix(30))
         }
         return try await fetchKoreaCharts()
+    }
+
+    // MARK: - Authenticated YouTube Music Account Sync
+
+    func fetchAccountLikedSongs() async throws -> [Track] {
+        for bid in ["VLLM", "FEmusic_liked_videos"] {
+            if let json = try? await post("browse", body: ["browseId": bid]) {
+                let tracks = deduplicate(extractTracks(from: json))
+                if !tracks.isEmpty {
+                    return Array(tracks.prefix(150))
+                }
+            }
+        }
+        return []
+    }
+
+    func fetchAccountPlaylists() async throws -> [RemotePlaylist] {
+        let json = try await post("browse", body: ["browseId": "FEmusic_liked_playlists"])
+        var out: [RemotePlaylist] = []
+        var seen = Set<String>()
+
+        findObjects(named: "musicTwoRowItemRenderer", in: json) { obj in
+            guard let nav = obj["navigationEndpoint"] as? [String: Any],
+                  let be = nav["browseEndpoint"] as? [String: Any],
+                  let bid = be["browseId"] as? String,
+                  bid.hasPrefix("VL"),
+                  bid != "VLLM",
+                  !seen.contains(bid) else { return }
+            let title = joinRuns(obj["title"]) ?? ""
+            guard !title.isEmpty else { return }
+            let sub = joinRuns(obj["subtitle"]) ?? "YouTube Music 재생목록"
+            let thumb = extractBestThumbnail(obj["thumbnailRenderer"])
+            seen.insert(bid)
+            out.append(RemotePlaylist(browseId: bid, title: title, subtitle: sub, thumbnailURL: thumb))
+        }
+        return out
+    }
+
+    func fetchPlaylistTracks(browseId: String) async throws -> [Track] {
+        let normalized = browseId.hasPrefix("VL") ? browseId : "VL\(browseId)"
+        let json = try await post("browse", body: ["browseId": normalized])
+        return deduplicate(extractTracks(from: json))
     }
 
     // MARK: - Radio / Up Next Queue

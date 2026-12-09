@@ -166,3 +166,16 @@ struct UserPlaylist: Identifiable, Codable, Hashable {
         self.createdAt = createdAt
     }
 }
+
+struct RemotePlaylist: Identifiable, Codable, Hashable {
+    var id: String { browseId }
+    let browseId: String
+    let title: String
+    let subtitle: String
+    let thumbnailURL: String
+
+    var artworkURL: URL? {
+        guard !thumbnailURL.isEmpty else { return nil }
+        return URL(string: thumbnailURL)
+    }
+}

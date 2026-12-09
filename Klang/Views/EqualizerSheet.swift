@@ -1,16 +1,19 @@
 import SwiftUI
+import UIKit
 
 struct EqualizerSheet: View {
     @ObservedObject var dsp: OndaDSPEngine
     @Environment(\.dismiss) private var dismiss
 
     @State private var showAdvanced: Bool = false
+    @State private var showAutoEqSheet: Bool = false
+    @State private var copyFeedback: Bool = false
 
     var body: some View {
         NavigationStack {
             ScrollView {
                 VStack(alignment: .leading, spacing: 18) {
-                    // Header Card: Master Toggle + A/B Compare + Reset
+                    // Header Card: Master Toggle
                     HStack {
                         VStack(alignment: .leading, spacing: 2) {
                             Text("사운드 · 이퀄라이저")
@@ -113,10 +116,10 @@ struct EqualizerSheet: View {
                         }
                     }
 
-                    // 10-Band Parametric Sliders
+                    // Parametric Sliders (10 ISO bands or up to 12 AutoEq bands)
                     VStack(alignment: .leading, spacing: 10) {
                         HStack {
-                            Text("10-밴드 파라메트릭 EQ")
+                            Text("\(dsp.bandsDB.count)-밴드 파라메트릭 EQ")
                                 .font(.system(size: 13, weight: .bold))
                                 .foregroundStyle(KlangTheme.textSecondary)
                             Spacer()
@@ -127,17 +130,17 @@ struct EqualizerSheet: View {
                         }
 
                         VStack(spacing: 10) {
-                            ForEach(0..<10, id: \.self) { idx in
+                            ForEach(0..<dsp.bandsDB.count, id: \.self) { idx in
                                 HStack(spacing: 10) {
-                                    Text(EQPreset.isoLabels[idx])
+                                    Text(dsp.freqLabel(at: idx))
                                         .font(.system(size: 12, weight: .bold))
                                         .foregroundStyle(KlangTheme.textSecondary)
-                                        .frame(width: 34, alignment: .leading)
+                                        .frame(width: 40, alignment: .leading)
                                         .monospacedDigit()
 
                                     Slider(
                                         value: Binding(
-                                            get: { dsp.bandsDB[idx] },
+                                            get: { idx < dsp.bandsDB.count ? dsp.bandsDB[idx] : 0 },
                                             set: { dsp.setBand(idx, value: $0) }
                                         ),
                                         in: -12...12,
@@ -145,7 +148,7 @@ struct EqualizerSheet: View {
                                     )
                                     .tint(dsp.enabled ? KlangTheme.accent : KlangTheme.textMuted)
 
-                                    Text(String(format: "%+.1f", dsp.bandsDB[idx]))
+                                    Text(String(format: "%+.1f", idx < dsp.bandsDB.count ? dsp.bandsDB[idx] : 0))
                                         .font(.system(size: 12, weight: .semibold))
                                         .foregroundStyle(KlangTheme.textPrimary)
                                         .frame(width: 42, alignment: .trailing)
@@ -157,9 +160,45 @@ struct EqualizerSheet: View {
                         .background(cardBg)
                     }
 
-                    // Collapsible Advanced Spatial Controls
+                    // Collapsible Advanced Controls + AutoEq / PC Profile Share
                     DisclosureGroup(isExpanded: $showAdvanced) {
                         VStack(spacing: 12) {
+                            HStack(spacing: 8) {
+                                Button {
+                                    showAutoEqSheet = true
+                                } label: {
+                                    Label("AutoEq / PC 가져오기", systemImage: "square.and.arrow.down")
+                                        .font(.system(size: 12, weight: .bold))
+                                        .foregroundStyle(.white)
+                                        .frame(maxWidth: .infinity)
+                                        .padding(.vertical, 10)
+                                        .background(
+                                            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                                .fill(KlangTheme.surfaceLight)
+                                        )
+                                }
+                                .buttonStyle(.plain)
+
+                                Button {
+                                    UIPasteboard.general.string = dsp.exportAPOProfile()
+                                    copyFeedback = true
+                                    DispatchQueue.main.asyncAfter(deadline: .now() + 1.8) {
+                                        copyFeedback = false
+                                    }
+                                } label: {
+                                    Label(copyFeedback ? "복사됨!" : "PC용 EQ 복사", systemImage: copyFeedback ? "checkmark" : "doc.on.doc")
+                                        .font(.system(size: 12, weight: .bold))
+                                        .foregroundStyle(copyFeedback ? KlangTheme.accent : .white)
+                                        .frame(maxWidth: .infinity)
+                                        .padding(.vertical, 10)
+                                        .background(
+                                            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                                .fill(KlangTheme.surfaceLight)
+                                        )
+                                }
+                                .buttonStyle(.plain)
+                            }
+
                             HStack {
                                 Text("공간 폭 \(Int(round(dsp.stereoWidth * 100)))%")
                                     .font(.system(size: 12, weight: .semibold))
@@ -201,7 +240,7 @@ struct EqualizerSheet: View {
                         }
                         .padding(.top, 10)
                     } label: {
-                        Text("고급 옵션 (공간 폭 · 좌우 밸런스)")
+                        Text("고급 옵션 (AutoEq · PC 공유 · 공간 폭 · 밸런스)")
                             .font(.system(size: 13, weight: .bold))
                             .foregroundStyle(KlangTheme.textPrimary)
                     }
@@ -219,6 +258,9 @@ struct EqualizerSheet: View {
                         .font(.system(size: 15, weight: .bold))
                         .foregroundStyle(KlangTheme.accent)
                 }
+            }
+            .sheet(isPresented: $showAutoEqSheet) {
+                AutoEqImportSheet(dsp: dsp)
             }
         }
     }
@@ -259,5 +301,98 @@ struct EqualizerSheet: View {
         let pct = Int(round(val * 100))
         if abs(pct) < 3 { return "밸런스 C" }
         return pct < 0 ? "밸런스 L \(abs(pct))%" : "밸런스 R \(pct)%"
+    }
+}
+
+private struct AutoEqImportSheet: View {
+    @ObservedObject var dsp: OndaDSPEngine
+    @Environment(\.dismiss) private var dismiss
+
+    @State private var text: String = ""
+    @State private var statusMsg: String = ""
+    @State private var isError: Bool = false
+
+    var body: some View {
+        NavigationStack {
+            VStack(alignment: .leading, spacing: 12) {
+                Text("autoeq.app 또는 PC용 Klang에서 복사한 Equalizer APO ParametricEQ 텍스트를 붙여넣으면 이어폰·헤드폰 전용 64비트 정밀 필터가 그대로 적용됩니다.")
+                    .font(.system(size: 12, weight: .medium))
+                    .foregroundStyle(KlangTheme.textSecondary)
+
+                TextEditor(text: $text)
+                    .font(.system(size: 12, design: .monospaced))
+                    .scrollContentBackground(.hidden)
+                    .foregroundStyle(.white)
+                    .padding(10)
+                    .background(
+                        RoundedRectangle(cornerRadius: 12, style: .continuous)
+                            .fill(KlangTheme.surface)
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 12, style: .continuous)
+                                    .stroke(KlangTheme.hairline, lineWidth: 1)
+                            )
+                    )
+                    .frame(minHeight: 200)
+
+                if !statusMsg.isEmpty {
+                    Text(statusMsg)
+                        .font(.system(size: 12, weight: .semibold))
+                        .foregroundStyle(isError ? Color(red: 1.0, green: 0.45, blue: 0.52) : Color(red: 0.55, green: 0.90, blue: 0.66))
+                }
+
+                HStack(spacing: 10) {
+                    Button {
+                        if let clip = UIPasteboard.general.string {
+                            text = clip
+                        }
+                    } label: {
+                        Label("클립보드 붙여넣기", systemImage: "doc.on.clipboard")
+                            .font(.system(size: 13, weight: .bold))
+                            .foregroundStyle(.white)
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 12)
+                            .background(
+                                RoundedRectangle(cornerRadius: 12, style: .continuous)
+                                    .fill(KlangTheme.surfaceLight)
+                            )
+                    }
+                    .buttonStyle(.plain)
+
+                    Button {
+                        let res = dsp.importAutoEqProfile(text)
+                        isError = !res.ok
+                        statusMsg = res.message
+                        if res.ok {
+                            DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) {
+                                dismiss()
+                            }
+                        }
+                    } label: {
+                        Text("적용하기")
+                            .font(.system(size: 13, weight: .bold))
+                            .foregroundStyle(.white)
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 12)
+                            .background(
+                                RoundedRectangle(cornerRadius: 12, style: .continuous)
+                                    .fill(KlangTheme.accent)
+                            )
+                    }
+                    .buttonStyle(.plain)
+                }
+
+                Spacer()
+            }
+            .padding(16)
+            .background(KlangTheme.canvas.ignoresSafeArea())
+            .navigationTitle("AutoEq / PC EQ 가져오기")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .topBarLeading) {
+                    Button("닫기") { dismiss() }
+                        .foregroundStyle(KlangTheme.textSecondary)
+                }
+            }
+        }
     }
 }

@@ -7,8 +7,10 @@ final class OndaDSPBridge {
     private var lock = os_unfair_lock_s()
     private var handle: UnsafeMutableRawPointer?
     private var sampleRate: Double = 44100.0
+    private var lastFreqs: [Double] = EQPreset.isoFreqs
     private var lastBands: [Double] = Array(repeating: 0.0, count: 10)
     private var lastQs: [Double] = EQPreset.defaultQs
+    private var lastKinds: [Int32] = EQPreset.defaultKinds
     private var lastPreamp: Double = 0.0
     private var activeDSP: Bool = true
     private var bypassCompare: Bool = false
@@ -39,8 +41,10 @@ final class OndaDSPBridge {
     func configure(
         enabled: Bool,
         bypass: Bool,
+        freqs: [Double],
         bands: [Double],
         qs: [Double],
+        kinds: [Int32],
         preamp: Double,
         autoLoudness: Bool,
         nightMode: Bool,
@@ -53,8 +57,10 @@ final class OndaDSPBridge {
         defer { os_unfair_lock_unlock(&lock) }
         guard let h = handle else { return }
 
+        lastFreqs = freqs
         lastBands = bands
         lastQs = qs
+        lastKinds = kinds
         lastPreamp = preamp
         bypassCompare = bypass
 
@@ -76,11 +82,11 @@ final class OndaDSPBridge {
 
     private func reconfigureLocked() {
         guard let h = handle else { return }
-        var freqs = EQPreset.isoFreqs
+        var freqs = lastFreqs
         var gains = lastBands
         var qs = lastQs
-        var kinds = EQPreset.defaultKinds
-        let count = Int32(min(freqs.count, gains.count))
+        var kinds = lastKinds
+        let count = Int32(min(min(freqs.count, gains.count), min(qs.count, kinds.count)))
         freqs.withUnsafeBufferPointer { fp in
             gains.withUnsafeBufferPointer { gp in
                 qs.withUnsafeBufferPointer { qp in
@@ -94,7 +100,7 @@ final class OndaDSPBridge {
                             qp.baseAddress,
                             kp.baseAddress,
                             count,
-                            1 // 2.5ms Lookahead Limiter permanently ON for zero clipping
+                            1 // 2.5ms Lookahead Limiter permanently ON
                         )
                     }
                 }
@@ -118,7 +124,6 @@ final class OndaDSPBridge {
         os_unfair_lock_unlock(&lock)
     }
 
-    /// Real-time audio thread callback (planar float32). Never blocks.
     func processPlanar(left: UnsafeMutablePointer<Float>, right: UnsafeMutablePointer<Float>?, frames: Int32) {
         guard os_unfair_lock_trylock(&lock) else { return }
         defer { os_unfair_lock_unlock(&lock) }
@@ -126,7 +131,6 @@ final class OndaDSPBridge {
         _ = onda_eq_process_planar(h, left, right, frames, 1.0)
     }
 
-    /// Real-time audio thread callback (interleaved float32). Never blocks.
     func processInterleaved(data: UnsafeMutablePointer<Float>, frames: Int32, channels: Int32) {
         guard os_unfair_lock_trylock(&lock) else { return }
         defer { os_unfair_lock_unlock(&lock) }
@@ -138,7 +142,10 @@ final class OndaDSPBridge {
 private struct PersistedDSPState: Codable {
     var enabled: Bool
     var presetKey: String
+    var freqs: [Double]?
     var bandsDB: [Double]
+    var qs: [Double]?
+    var kinds: [Int32]?
     var preampDB: Double
     var autoLoudness: Bool
     var nightMode: Bool
@@ -155,8 +162,10 @@ final class OndaDSPEngine: ObservableObject {
     @Published var enabled: Bool = true
     @Published var bypassCompare: Bool = false
     @Published var presetKey: String = "harman"
+    @Published var freqs: [Double] = EQPreset.isoFreqs
     @Published var bandsDB: [Double] = EQPreset.allPresets[1].bands
     @Published var qs: [Double] = EQPreset.allPresets[1].qs
+    @Published var kinds: [Int32] = EQPreset.defaultKinds
     @Published var preampDB: Double = EQPreset.allPresets[1].preamp
     @Published var autoLoudness: Bool = true
     @Published var nightMode: Bool = false
@@ -169,6 +178,7 @@ final class OndaDSPEngine: ObservableObject {
 
     var activePresetLabel: String {
         if !enabled { return "EQ 끔" }
+        if presetKey == "autoeq" { return "AutoEq" }
         if let p = EQPreset.allPresets.first(where: { $0.key == presetKey }) {
             return p.label
         }
@@ -182,8 +192,10 @@ final class OndaDSPEngine: ObservableObject {
 
     func applyPreset(_ preset: EQPreset) {
         presetKey = preset.key
+        freqs = EQPreset.isoFreqs
         bandsDB = preset.bands
         qs = preset.qs
+        kinds = EQPreset.defaultKinds
         preampDB = preset.preamp
         stereoWidth = preset.stereoWidth
         enabled = true
@@ -196,8 +208,9 @@ final class OndaDSPEngine: ObservableObject {
         guard index >= 0 && index < bandsDB.count else { return }
         let clamped = max(-12.0, min(12.0, (value * 2.0).rounded() / 2.0))
         bandsDB[index] = clamped
-        presetKey = "custom"
-        // Auto-preamp headroom protection
+        if presetKey != "autoeq" {
+            presetKey = "custom"
+        }
         let maxBoost = bandsDB.max() ?? 0.0
         preampDB = maxBoost > 0 ? -min(maxBoost + 0.5, 12.0) : 0.0
         pushToBridge()
@@ -217,12 +230,120 @@ final class OndaDSPEngine: ObservableObject {
         saveState()
     }
 
+    // MARK: - Equalizer APO / AutoEq Import & Export (100% compatible with PC Klang)
+
+    func importAutoEqProfile(_ rawText: String) -> (ok: Bool, message: String) {
+        var parsedPreamp: Double?
+        var newFreqs: [Double] = []
+        var newGains: [Double] = []
+        var newQs: [Double] = []
+        var newKinds: [Int32] = []
+
+        let preampRx = try? NSRegularExpression(pattern: #"Preamp:\s*([+-]?\d+(?:\.\d+)?)\s*dB"#, options: [.caseInsensitive])
+        let filterRx = try? NSRegularExpression(
+            pattern: #"Filter\s+\d+:\s*ON\s+(PK|LSC|HSC|LS|HS|LP|HP|LPQ|HPQ)\s+Fc\s+(\d+(?:\.\d+)?)\s*Hz\s+Gain\s+([+-]?\d+(?:\.\d+)?)\s*dB(?:\s+Q\s+(\d+(?:\.\d+)?))?"#,
+            options: [.caseInsensitive]
+        )
+
+        for rawLine in rawText.components(separatedBy: .newlines) {
+            let line = rawLine.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !line.isEmpty, !line.hasPrefix("#") else { continue }
+            let ns = line as NSString
+            let range = NSRange(location: 0, length: ns.length)
+
+            if let m = preampRx?.firstMatch(in: line, range: range), m.range(at: 1).location != NSNotFound {
+                parsedPreamp = Double(ns.substring(with: m.range(at: 1)))
+                continue
+            }
+
+            if let m = filterRx?.firstMatch(in: line, range: range), newFreqs.count < 12 {
+                let typeStr = ns.substring(with: m.range(at: 1)).uppercased()
+                guard let fc = Double(ns.substring(with: m.range(at: 2))),
+                      let gain = Double(ns.substring(with: m.range(at: 3))) else { continue }
+                let qVal: Double
+                if m.range(at: 4).location != NSNotFound, let parsedQ = Double(ns.substring(with: m.range(at: 4))) {
+                    qVal = max(0.1, min(18.0, parsedQ))
+                } else {
+                    qVal = (typeStr.hasPrefix("LS") || typeStr.hasPrefix("HS")) ? 0.7071 : 1.414
+                }
+
+                let kind: Int32
+                switch typeStr {
+                case "LSC", "LS": kind = 1
+                case "HSC", "HS": kind = 2
+                case "LP", "LPQ": kind = 3
+                case "HP", "HPQ": kind = 4
+                default: kind = 0
+                }
+
+                newFreqs.append(max(20.0, min(20000.0, fc)))
+                newGains.append(max(-15.0, min(15.0, gain)))
+                newQs.append(qVal)
+                newKinds.append(kind)
+            }
+        }
+
+        guard !newFreqs.isEmpty else {
+            return (false, "유효한 Equalizer APO / AutoEq 필터 줄을 찾지 못했습니다.")
+        }
+
+        freqs = newFreqs
+        bandsDB = newGains
+        qs = newQs
+        kinds = newKinds
+        if let p = parsedPreamp {
+            preampDB = max(-15.0, min(6.0, p))
+        } else {
+            let maxBoost = newGains.max() ?? 0.0
+            preampDB = maxBoost > 0 ? -min(maxBoost + 0.5, 12.0) : 0.0
+        }
+        presetKey = "autoeq"
+        enabled = true
+        bypassCompare = false
+        pushToBridge()
+        saveState()
+        return (true, "AutoEq 프로파일 \(newFreqs.count)개 필터 적용 완료!")
+    }
+
+    func exportAPOProfile() -> String {
+        var lines: [String] = []
+        lines.append(String(format: "Preamp: %.1f dB", preampDB))
+        let count = min(min(freqs.count, bandsDB.count), min(qs.count, kinds.count))
+        for i in 0..<count {
+            let typeStr: String
+            switch kinds[i] {
+            case 1: typeStr = "LSC"
+            case 2: typeStr = "HSC"
+            case 3: typeStr = "LPQ"
+            case 4: typeStr = "HPQ"
+            default: typeStr = "PK"
+            }
+            lines.append(String(
+                format: "Filter %d: ON %@ Fc %.0f Hz Gain %.1f dB Q %.2f",
+                i + 1, typeStr, freqs[i], bandsDB[i], qs[i]
+            ))
+        }
+        return lines.joined(separator: "\n")
+    }
+
+    func freqLabel(at index: Int) -> String {
+        guard index < freqs.count else { return "" }
+        let hz = freqs[index]
+        if hz >= 1000 {
+            let k = hz / 1000.0
+            return abs(k - k.rounded()) < 0.05 ? "\(Int(k.rounded()))K" : String(format: "%.1fK", k)
+        }
+        return "\(Int(hz.rounded()))"
+    }
+
     func pushToBridge() {
         bridge.configure(
             enabled: enabled,
             bypass: bypassCompare,
+            freqs: freqs,
             bands: bandsDB,
             qs: qs,
+            kinds: kinds,
             preamp: preampDB,
             autoLoudness: autoLoudness,
             nightMode: nightMode,
@@ -237,7 +358,10 @@ final class OndaDSPEngine: ObservableObject {
         let st = PersistedDSPState(
             enabled: enabled,
             presetKey: presetKey,
+            freqs: freqs,
             bandsDB: bandsDB,
+            qs: qs,
+            kinds: kinds,
             preampDB: preampDB,
             autoLoudness: autoLoudness,
             nightMode: nightMode,
@@ -258,11 +382,11 @@ final class OndaDSPEngine: ObservableObject {
         }
         enabled = st.enabled
         presetKey = st.presetKey
-        if st.bandsDB.count == 10 { bandsDB = st.bandsDB }
-        if let p = EQPreset.allPresets.first(where: { $0.key == st.presetKey }) {
-            qs = p.qs
-        } else {
-            qs = EQPreset.defaultQs
+        if !st.bandsDB.isEmpty {
+            bandsDB = st.bandsDB
+            freqs = (st.freqs?.count == st.bandsDB.count) ? st.freqs! : EQPreset.isoFreqs
+            qs = (st.qs?.count == st.bandsDB.count) ? st.qs! : EQPreset.defaultQs
+            kinds = (st.kinds?.count == st.bandsDB.count) ? st.kinds! : EQPreset.defaultKinds
         }
         preampDB = st.preampDB
         autoLoudness = st.autoLoudness

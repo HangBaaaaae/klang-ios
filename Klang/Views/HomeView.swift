@@ -5,9 +5,11 @@ struct HomeView: View {
     @ObservedObject var library: LibraryStore
     let onOpenEQ: () -> Void
 
+    @ObservedObject private var auth = KeychainAuthStore.shared
     @State private var chartTracks: [Track] = []
     @State private var isLoading: Bool = false
     @State private var loadError: String?
+    @State private var showLoginSheet: Bool = false
 
     var body: some View {
         NavigationStack {
@@ -19,7 +21,7 @@ struct HomeView: View {
                             Text(KlangTheme.timeGreeting)
                                 .font(.system(size: 24, weight: .heavy))
                                 .foregroundStyle(KlangTheme.textPrimary)
-                            Text("Klang Studio DSP · 64-bit Sound Engine")
+                            Text(auth.isSignedIn ? "YouTube Music 맞춤 추천 · 64-bit DSP" : "Klang Studio DSP · 64-bit Sound Engine")
                                 .font(.system(size: 12, weight: .semibold))
                                 .foregroundStyle(KlangTheme.textSecondary)
                         }
@@ -85,10 +87,10 @@ struct HomeView: View {
                         }
                     }
 
-                    // Korea Top Charts / Quick Picks
+                    // Personalized Home Picks (if logged in) OR Korea Charts
                     VStack(alignment: .leading, spacing: 10) {
                         HStack {
-                            Text("인기 차트 · 추천 선곡")
+                            Text(auth.isSignedIn ? "맞춤 추천 · 빠른 선곡" : "인기 차트 · 추천 선곡")
                                 .font(.system(size: 18, weight: .bold))
                                 .foregroundStyle(KlangTheme.textPrimary)
                             Spacer()
@@ -111,7 +113,7 @@ struct HomeView: View {
                         if isLoading && chartTracks.isEmpty {
                             HStack {
                                 Spacer()
-                                ProgressView("차트를 불러오는 중...")
+                                ProgressView("선곡을 불러오는 중...")
                                     .tint(KlangTheme.accent)
                                     .foregroundStyle(KlangTheme.textSecondary)
                                     .padding(.vertical, 44)
@@ -123,7 +125,7 @@ struct HomeView: View {
                                     .font(.system(size: 13))
                                     .foregroundStyle(KlangTheme.textSecondary)
                                 Button("다시 불러오기") {
-                                    Task { await loadCharts(force: true) }
+                                    Task { await loadFeed(force: true) }
                                 }
                                 .buttonStyle(.bordered)
                                 .tint(KlangTheme.accent)
@@ -153,10 +155,16 @@ struct HomeView: View {
             }
             .background(KlangTheme.canvas.ignoresSafeArea())
             .refreshable {
-                await loadCharts(force: true)
+                await loadFeed(force: true)
+                if auth.isSignedIn {
+                    await library.syncAccountLibrary()
+                }
             }
             .task {
-                await loadCharts(force: false)
+                await loadFeed(force: false)
+                if auth.isSignedIn && library.accountLikedTracks.isEmpty {
+                    await library.syncAccountLibrary()
+                }
             }
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
@@ -170,16 +178,38 @@ struct HomeView: View {
                             .foregroundStyle(.white)
                     }
                 }
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button {
+                        showLoginSheet = true
+                    } label: {
+                        Image(systemName: auth.isSignedIn ? "person.crop.circle.badge.checkmark" : "person.crop.circle")
+                            .font(.system(size: 18, weight: .semibold))
+                            .foregroundStyle(auth.isSignedIn ? Color(red: 0.55, green: 0.90, blue: 0.66) : KlangTheme.textSecondary)
+                    }
+                }
+            }
+            .sheet(isPresented: $showLoginSheet) {
+                GoogleSignInSheet {
+                    Task {
+                        await loadFeed(force: true)
+                        await library.syncAccountLibrary()
+                    }
+                }
             }
         }
     }
 
-    private func loadCharts(force: Bool) async {
+    private func loadFeed(force: Bool) async {
         if !force && !chartTracks.isEmpty { return }
         isLoading = true
         loadError = nil
         do {
-            let tracks = try await InnertubeService.shared.fetchKoreaCharts()
+            let tracks: [Track]
+            if auth.isSignedIn {
+                tracks = try await InnertubeService.shared.fetchHomePicks()
+            } else {
+                tracks = try await InnertubeService.shared.fetchKoreaCharts()
+            }
             chartTracks = tracks
         } catch {
             loadError = "네트워크 연결을 확인해 주세요."

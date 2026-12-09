@@ -90,22 +90,24 @@ jobs:
           else
             gh release create "${TAG}" Klang-iOS.ipa \
               --title "Klang iOS ${TAG}" \
-              --notes "Klang iOS native SwiftUI player with 64-bit C99 Studio DSP (10-Band Parametric EQ + 2.5ms Lookahead Limiter), Background Playback, Lock Screen / AirPods Controls, and Synced Lyrics."
+              --notes "Klang iOS ${TAG}: Google/YouTube Music 계정 연동 및 보관함·재생목록 동기화, 오프라인 저장(비행기 모드 재생), 가사 한글 번역 & ±0.1s 싱크 미세조절, 수면 타이머 & 배속, AutoEq / PC EQ 가져오기·복사, 순수 C99 64비트 Studio DSP."
           fi
 
           python3 - <<'PY'
-          import datetime, json, os
+          import datetime, json, os, re
 
           repo = os.environ["GITHUB_REPOSITORY"]
-          version = open("project.yml", encoding="utf-8").read()
-          import re
-          m = re.search(r'MARKETING_VERSION:\s*"([^"]+)"', version)
-          ver = m.group(1) if m else "0.1.0"
+          proj = open("project.yml", encoding="utf-8").read()
+          m_ver = re.search(r'MARKETING_VERSION:\s*"([^"]+)"', proj)
+          m_bld = re.search(r'CURRENT_PROJECT_VERSION:\s*"([^"]+)"', proj)
+          ver = m_ver.group(1) if m_ver else "1.0.0"
+          bld = m_bld.group(1) if m_bld else "1"
           tag = f"v{ver}"
           size = os.path.getsize("Klang-iOS.ipa")
           today = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%d")
           dl_url = f"https://github.com/{repo}/releases/download/{tag}/Klang-iOS.ipa"
           icon_url = f"https://raw.githubusercontent.com/{repo}/main/icon.png"
+          notes = f"Klang iOS {tag}: YouTube Music 계정 동기화 · 오프라인 다운로드 · 가사 한글 번역 & 싱크 조절 · 수면 타이머 & 배속 · AutoEq / PC EQ 공유 · 64-bit C99 Studio DSP"
 
           source = {
               "$schema": "https://json.schemastore.org/altstore-source.json",
@@ -120,11 +122,12 @@ jobs:
                       "bundleIdentifier": "dev.hangbaaaae.klang",
                       "developerName": "HangBaaaaae",
                       "subtitle": "64-bit Studio DSP YouTube Music Player",
-                      "localizedDescription": "Klang for iPhone: 광고 없는 YouTube Music 재생, 순수 C99 64비트 10밴드 파라메트릭 EQ + 2.5ms Lookahead 리미터, 싱크 가사, 백그라운드/잠금화면/에어팟 컨트롤.",
+                      "localizedDescription": notes,
                       "iconURL": icon_url,
                       "tintColor": "FF4D6D",
                       "version": ver,
                       "versionDate": today,
+                      "versionDescription": notes,
                       "date": today,
                       "downloadURL": dl_url,
                       "size": size,
@@ -132,8 +135,9 @@ jobs:
                       "versions": [
                           {
                               "version": ver,
+                              "buildVersion": bld,
                               "date": today,
-                              "localizedDescription": f"Klang iOS {tag} 자동 빌드 (64-bit C99 Studio DSP + 싱크 가사 + 백그라운드 재생)",
+                              "localizedDescription": notes,
                               "downloadURL": dl_url,
                               "size": size,
                               "minOSVersion": "16.0",
@@ -148,7 +152,7 @@ jobs:
           with open("source.json", "w", encoding="utf-8") as f:
               json.dump(source, f, ensure_ascii=False, indent=2)
               f.write("\n")
-          print(f"Updated source.json: version={ver}, size={size}")
+          print(f"Updated source.json: version={ver} (build {bld}), size={size}")
           PY
 
           git config user.name "github-actions[bot]"

@@ -40,7 +40,12 @@ struct TrackRow: View {
     let onAddToQueue: () -> Void
     let onToggleLike: () -> Void
 
+    @ObservedObject private var offline = OfflineDownloadManager.shared
+
     var body: some View {
+        let downloaded = offline.isDownloaded(track.videoId)
+        let downloading = offline.isDownloading(track.videoId)
+
         Button(action: onTap) {
             HStack(spacing: 12) {
                 ZStack {
@@ -62,6 +67,15 @@ struct TrackRow: View {
                         .lineLimit(1)
 
                     HStack(spacing: 5) {
+                        if downloaded {
+                            Image(systemName: "arrow.down.circle.fill")
+                                .font(.system(size: 11))
+                                .foregroundStyle(Color(red: 0.55, green: 0.90, blue: 0.66))
+                        } else if downloading {
+                            ProgressView()
+                                .scaleEffect(0.6)
+                                .tint(KlangTheme.accent)
+                        }
                         Text(track.artist)
                             .font(.system(size: 13, weight: .medium))
                             .foregroundStyle(KlangTheme.textSecondary)
@@ -96,6 +110,19 @@ struct TrackRow: View {
             }
             Button(action: onAddToQueue) {
                 Label("재생 목록에 추가", systemImage: "text.append")
+            }
+            if downloaded {
+                Button(role: .destructive) {
+                    offline.delete(videoId: track.videoId)
+                } label: {
+                    Label("오프라인 저장 삭제", systemImage: "trash")
+                }
+            } else {
+                Button {
+                    offline.download(track)
+                } label: {
+                    Label("오프라인 저장 (데이터 절약)", systemImage: "arrow.down.circle")
+                }
             }
             Button(action: onToggleLike) {
                 Label(isLiked ? "좋아요 취소" : "좋아요", systemImage: isLiked ? "heart.slash" : "heart")

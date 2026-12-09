@@ -11,13 +11,25 @@ final class AudioPlayerManager: ObservableObject {
     @Published var currentIndex: Int = -1
     @Published var isPlaying: Bool = false
     @Published var isLoading: Bool = false
+    @Published var isPlayingOffline: Bool = false
     @Published var currentTime: Double = 0
     @Published var duration: Double = 0
     @Published var isShuffled: Bool = false
     @Published var repeatMode: RepeatMode = .off
+    @Published var playbackRate: Float = 1.0
     @Published var errorMessage: String?
+
+    // Lyrics & Translation & Per-Track Sync Offset
     @Published var lyrics: LyricsResult?
     @Published var isLoadingLyrics: Bool = false
+    @Published var lyricsOffsetSeconds: Double = 0.0
+    @Published var showLyricsTranslation: Bool = false
+    @Published var translatedLines: [String] = []
+    @Published var isTranslatingLyrics: Bool = false
+
+    // Sleep Timer
+    @Published var sleepSecondsRemaining: Int?
+    @Published var sleepAtEndOfTrack: Bool = false
 
     let dsp = OndaDSPEngine()
     private weak var library: LibraryStore?
@@ -27,7 +39,19 @@ final class AudioPlayerManager: ObservableObject {
     private var endObserver: NSObjectProtocol?
     private var playTask: Task<Void, Never>?
     private var lyricsTask: Task<Void, Never>?
+    private var translateTask: Task<Void, Never>?
+    private var sleepTimer: Timer?
     private var artworkImage: UIImage?
+
+    private let lyricsOffsetKeyPrefix = "klang_lyr_offset_"
+
+    var sleepTimerBadgeText: String? {
+        if sleepAtEndOfTrack { return "이 곡 후 종료" }
+        guard let sec = sleepSecondsRemaining, sec > 0 else { return nil }
+        let m = sec / 60
+        let s = sec % 60
+        return String(format: "%d:%02d", m, s)
+    }
 
     init() {
         player.automaticallyWaitsToMinimizeStalling = true
@@ -56,7 +80,6 @@ final class AudioPlayerManager: ObservableObject {
         } else {
             queue = [track]
             currentIndex = 0
-            // Auto-populate smart radio Up-Next tracks in background
             Task { [weak self] in
                 let related = await InnertubeService.shared.fetchRadioQueue(seedVideoId: track.videoId)
                 guard let self, self.currentTrack?.videoId == track.videoId, !related.isEmpty else { return }
@@ -80,8 +103,17 @@ final class AudioPlayerManager: ObservableObject {
             isPlaying = false
         } else {
             activateAudioSession()
-            player.play()
+            player.playImmediately(atRate: playbackRate)
             isPlaying = true
+        }
+        updateNowPlayingInfo()
+    }
+
+    func setPlaybackRate(_ rate: Float) {
+        let clamped = max(0.5, min(2.0, rate))
+        playbackRate = clamped
+        if isPlaying {
+            player.rate = clamped
         }
         updateNowPlayingInfo()
     }
@@ -99,10 +131,17 @@ final class AudioPlayerManager: ObservableObject {
     }
 
     func nextTrack(userInitiated: Bool = true) {
+        if !userInitiated && sleepAtEndOfTrack {
+            sleepAtEndOfTrack = false
+            player.pause()
+            isPlaying = false
+            updateNowPlayingInfo()
+            return
+        }
         guard !queue.isEmpty else { return }
         if !userInitiated && repeatMode == .one {
             seek(to: 0)
-            player.play()
+            player.playImmediately(atRate: playbackRate)
             isPlaying = true
             return
         }
@@ -159,19 +198,98 @@ final class AudioPlayerManager: ObservableObject {
         queue.insert(track, at: insertIdx)
     }
 
-    // MARK: - Core Streaming + C99 Studio DSP Tap
+    // MARK: - Sleep Timer
+
+    func setSleepTimer(minutes: Int) {
+        cancelSleepTimer()
+        guard minutes > 0 else { return }
+        sleepSecondsRemaining = minutes * 60
+        sleepTimer = Timer.scheduledTimer(withTimeInterval: 1.0, repeats: true) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                guard let self, let rem = self.sleepSecondsRemaining else { return }
+                if rem <= 1 {
+                    self.cancelSleepTimer()
+                    self.player.pause()
+                    self.isPlaying = false
+                    self.updateNowPlayingInfo()
+                } else {
+                    self.sleepSecondsRemaining = rem - 1
+                }
+            }
+        }
+    }
+
+    func setSleepAtEndOfTrack() {
+        cancelSleepTimer()
+        sleepAtEndOfTrack = true
+    }
+
+    func cancelSleepTimer() {
+        sleepTimer?.invalidate()
+        sleepTimer = nil
+        sleepSecondsRemaining = nil
+        sleepAtEndOfTrack = false
+    }
+
+    // MARK: - Lyrics Sync Offset & Korean Translation
+
+    func adjustLyricsOffset(by delta: Double) {
+        guard let vid = currentTrack?.videoId else { return }
+        let next = ((lyricsOffsetSeconds + delta) * 10.0).rounded() / 10.0
+        lyricsOffsetSeconds = max(-5.0, min(5.0, next))
+        UserDefaults.standard.set(lyricsOffsetSeconds, forKey: lyricsOffsetKeyPrefix + vid)
+    }
+
+    func resetLyricsOffset() {
+        guard let vid = currentTrack?.videoId else { return }
+        lyricsOffsetSeconds = 0.0
+        UserDefaults.standard.removeObject(forKey: lyricsOffsetKeyPrefix + vid)
+    }
+
+    func toggleLyricsTranslation() {
+        showLyricsTranslation.toggle()
+        if showLyricsTranslation {
+            runTranslationIfNeeded()
+        }
+    }
+
+    private func runTranslationIfNeeded() {
+        guard showLyricsTranslation,
+              let track = currentTrack,
+              let lyr = lyrics,
+              lyr.isSynced,
+              lyr.needsKoreanTranslation else { return }
+
+        translateTask?.cancel()
+        isTranslatingLyrics = true
+        let lines = lyr.syncedLines.map(\.text)
+        let vid = track.videoId
+        translateTask = Task { [weak self] in
+            let tr = await LyricsService.shared.translateLinesToKorean(videoId: vid, lines: lines)
+            guard !Task.isCancelled else { return }
+            self?.translatedLines = tr
+            self?.isTranslatingLyrics = false
+        }
+    }
+
+    // MARK: - Core Streaming (Offline-First) + C99 Studio DSP Tap
 
     private func startTrack(_ track: Track) {
         playTask?.cancel()
         lyricsTask?.cancel()
+        translateTask?.cancel()
 
         currentTrack = track
         errorMessage = nil
         isLoading = true
+        isPlayingOffline = false
         currentTime = 0
         duration = Double(track.durationSeconds)
         artworkImage = nil
         lyrics = nil
+        translatedLines = []
+        isTranslatingLyrics = false
+        lyricsOffsetSeconds = UserDefaults.standard.double(forKey: lyricsOffsetKeyPrefix + track.videoId)
         library?.recordPlay(track)
 
         activateAudioSession()
@@ -180,16 +298,24 @@ final class AudioPlayerManager: ObservableObject {
         loadLyricsForTrack(track)
 
         let bridge = dsp.bridge
+        let rate = playbackRate
         playTask = Task { [weak self] in
             guard let self else { return }
             do {
-                let url = try await StreamResolver.shared.resolveAudioURL(videoId: track.videoId)
+                let url: URL
+                if let local = OfflineDownloadManager.shared.localFileURL(for: track.videoId) {
+                    url = local
+                    self.isPlayingOffline = true
+                } else {
+                    url = try await StreamResolver.shared.resolveAudioURL(videoId: track.videoId)
+                    self.isPlayingOffline = false
+                }
                 guard !Task.isCancelled else { return }
 
                 let asset = AVURLAsset(url: url)
                 let item = AVPlayerItem(asset: asset)
+                item.audioTimePitchAlgorithm = .spectral
 
-                // Attach Klang's pure C99 64-bit Studio DSP via MTAudioProcessingTap
                 if let audioTrack = try? await asset.loadTracks(withMediaType: .audio).first {
                     AudioTapProcessor.attach(to: item, track: audioTrack, bridge: bridge)
                 }
@@ -197,12 +323,11 @@ final class AudioPlayerManager: ObservableObject {
                 guard !Task.isCancelled else { return }
                 bridge.resetAll()
                 self.player.replaceCurrentItem(with: item)
-                self.player.play()
+                self.player.playImmediately(atRate: rate)
                 self.isPlaying = true
                 self.isLoading = false
                 self.updateNowPlayingInfo()
 
-                // Pre-resolve next track URL in background for fast gapless-like transition
                 self.prefetchNextTrack()
             } catch {
                 guard !Task.isCancelled else { return }
@@ -218,6 +343,7 @@ final class AudioPlayerManager: ObservableObject {
         let nextIdx = currentIndex + 1
         guard nextIdx >= 0 && nextIdx < queue.count else { return }
         let nextVid = queue[nextIdx].videoId
+        if OfflineDownloadManager.shared.localFileURL(for: nextVid) != nil { return }
         Task.detached(priority: .utility) {
             _ = try? await StreamResolver.shared.resolveAudioURL(videoId: nextVid)
         }
@@ -230,6 +356,7 @@ final class AudioPlayerManager: ObservableObject {
             guard !Task.isCancelled else { return }
             self?.lyrics = result
             self?.isLoadingLyrics = false
+            self?.runTranslationIfNeeded()
         }
     }
 
@@ -304,7 +431,7 @@ final class AudioPlayerManager: ObservableObject {
             MPMediaItemPropertyAlbumTitle: track.album.isEmpty ? "Klang" : track.album,
             MPMediaItemPropertyPlaybackDuration: max(duration, Double(track.durationSeconds)),
             MPNowPlayingInfoPropertyElapsedPlaybackTime: currentTime,
-            MPNowPlayingInfoPropertyPlaybackRate: isPlaying ? 1.0 : 0.0,
+            MPNowPlayingInfoPropertyPlaybackRate: isPlaying ? Double(playbackRate) : 0.0,
         ]
         if let img = artworkImage {
             info[MPMediaItemPropertyArtwork] = MPMediaItemArtwork(boundsSize: img.size) { _ in img }
@@ -374,7 +501,7 @@ final class AudioPlayerManager: ObservableObject {
                           let optVal = info[AVAudioSessionInterruptionOptionKey] as? UInt,
                           AVAudioSession.InterruptionOptions(rawValue: optVal).contains(.shouldResume) {
                     self.activateAudioSession()
-                    self.player.play()
+                    self.player.playImmediately(atRate: self.playbackRate)
                     self.isPlaying = true
                     self.updateNowPlayingInfo()
                 }
